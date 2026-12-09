@@ -29,6 +29,27 @@ int ena_pci_match_id(uint16_t vendor_id, uint16_t device_id)
 	return 0;
 }
 
+uint64_t ena_pci_bar_size_from_mask(uint32_t mask_lo, uint32_t mask_hi,
+				    int bar64)
+{
+	if (bar64) {
+		uint64_t mask64 =
+		    ((uint64_t)mask_hi << 32) | (mask_lo & ~0x0Fu);
+
+		if (mask64 == 0)
+			return 0;
+		return (~mask64) + 1;
+	} else {
+		/* Invert at 32-bit width. A 64-bit invert sets the upper
+		 * 32 bits and gives a wrong size. [Ticket 0f4a3ffebd] */
+		uint32_t mask32 = mask_lo & ~0x0Fu;
+
+		if (mask32 == 0)
+			return 0;
+		return (uint32_t)((~mask32) + 1u);
+	}
+}
+
 #ifdef __Unikraft__
 
 /*
@@ -115,7 +136,7 @@ static inline uint64_t pci_read_bar_size(const struct pci_address *addr,
 	uint32_t bar_lo_orig = pci_read32(addr, reg);
 	uint32_t bar_hi_orig = 0;
 	uint32_t mask_lo;
-	uint64_t mask;
+	uint32_t mask_hi = 0;
 	bool bar64 = ((bar_lo_orig & 0x06) == 0x04);
 
 	if (bar64)
@@ -126,27 +147,14 @@ static inline uint64_t pci_read_bar_size(const struct pci_address *addr,
 		pci_write32(addr, reg + 4, 0xFFFFFFFFu);
 
 	mask_lo = pci_read32(addr, reg);
-	if (bar64) {
-		uint32_t mask_hi = pci_read32(addr, reg + 4);
-
-		/* A size that fits in the low dword reads back with a
-		 * defined low mask. A larger size spans the high dword. */
-		if (mask_lo == 0xFFFFFFFFu)
-			mask = ((uint64_t)mask_hi << 32) | mask_lo;
-		else
-			mask = mask_lo & ~0x0Fu;
-	} else {
-		mask = mask_lo & ~0x0Fu;
-	}
+	if (bar64)
+		mask_hi = pci_read32(addr, reg + 4);
 
 	pci_write32(addr, reg, bar_lo_orig);
 	if (bar64)
 		pci_write32(addr, reg + 4, bar_hi_orig);
 
-	if (mask == 0)
-		return 0;
-
-	return (~mask) + 1;
+	return ena_pci_bar_size_from_mask(mask_lo, mask_hi, bar64);
 }
 
 static void *ena_pci_map_bar(uint64_t phys_addr, uint64_t size,
