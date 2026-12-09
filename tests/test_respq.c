@@ -638,7 +638,8 @@ static int test_deep_pipeline(void)
 	for (i = 0; i < N_REQ; i++) {
 		const char *want =
 		    (i % 2 == 0) ? PLAIN_BODY ": 13" : JSON_BODY ": 27";
-		char gotc[BODY_SLOT + 8];
+		/* 39 body bytes, ": ", up to 20 digits, and the NUL. */
+		char gotc[BODY_SLOT + 24];
 		snprintf(gotc, sizeof(gotc), "%.39s: %zu", got_bodies[i],
 			 strlen(got_bodies[i]));
 		if (strcmp(gotc, want) != 0) {
