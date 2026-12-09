@@ -27,6 +27,25 @@ static void test_pci_id_matching(void)
 	printf("[PASS] test_pci_id_matching passed\n");
 }
 
+static void test_pci_bar_size_from_mask(void)
+{
+	printf("[TEST] Running test_pci_bar_size_from_mask...\n");
+	/* Ticket 0f4a3ffebd: c6a.large BAR2 is a 32-bit prefetchable BAR. */
+	assert(ena_pci_bar_size_from_mask(0xfffc0008u, 0, 0) == 0x40000u);
+	/* 32-bit memory BAR, 16 KiB. */
+	assert(ena_pci_bar_size_from_mask(0xffffc000u, 0, 0) == 0x4000u);
+	/* Unimplemented BAR. */
+	assert(ena_pci_bar_size_from_mask(0, 0, 0) == 0);
+	assert(ena_pci_bar_size_from_mask(0x0000000fu, 0, 0) == 0);
+	/* 64-bit BAR smaller than 4 GiB: the high dword reads all ones. */
+	assert(ena_pci_bar_size_from_mask(0xffffc00cu, 0xffffffffu, 1) ==
+	       0x4000u);
+	/* 64-bit BAR of 8 GiB: the low dword reads zero. */
+	assert(ena_pci_bar_size_from_mask(0x0000000cu, 0xfffffffeu, 1) ==
+	       0x200000000ull);
+	printf("[PASS] test_pci_bar_size_from_mask passed\n");
+}
+
 static void test_bar0_scaffold_initialization(void)
 {
 	printf("[TEST] Running test_bar0_scaffold_initialization...\n");
@@ -207,6 +226,7 @@ int main(void)
 	printf("Running Unikraft ENA Phase 1 Test Suite \n");
 	printf("========================================\n");
 	test_pci_id_matching();
+	test_pci_bar_size_from_mask();
 	test_bar0_scaffold_initialization();
 	test_device_status_and_reset();
 	test_reset_delay_polls();

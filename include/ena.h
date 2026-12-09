@@ -140,6 +140,11 @@ struct ena_adapter {
  */
 int ena_pci_match_id(uint16_t vendor_id, uint16_t device_id);
 
+/* Compute a PCI BAR size from the mask read back after writing all ones.
+ * Pass mask_hi as 0 for a 32-bit BAR. Return 0 for an unimplemented BAR. */
+uint64_t ena_pci_bar_size_from_mask(uint32_t mask_lo, uint32_t mask_hi,
+				    int bar64);
+
 /**
  * Trigger a hardware controller reset via the DEV_CTL register.
  *
