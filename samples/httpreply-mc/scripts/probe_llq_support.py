@@ -30,6 +30,12 @@ with BootMode=uefi. That path targets the Nitro v4+ hosts (c7a, c7i,
 c8i) where the BIOS disk posts zero console bytes on every capture
 channel. [Ticket 4c93afcdfc]
 
+UEFI capture facts from the 2026-12-11 run [Ticket 4c93afcdfc]:
+get-console-output works on c7a under UEFI. The VGA mirror is gone
+(libvgacons fails under the EFI stub), so path 2 does not apply. The
+host console ring is small: an app that keeps printing can push the
+early ena lines out before the first poll.
+
 The script tears each probe instance down before the next type, then
 removes the AMI and snapshot.
 
@@ -133,7 +139,7 @@ def instance_state(iid):
     return out.split()[0] if out else "gone"
 
 
-def wait_state(iid, want, limit=240):
+def wait_state(iid, want, limit=480):
     start = time.time()
     while time.time() - start < limit:
         st = instance_state(iid)
