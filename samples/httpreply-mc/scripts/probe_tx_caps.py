@@ -33,15 +33,19 @@ import sys
 import time
 from pathlib import Path
 
+import base64
+import os
+import subprocess
+import tempfile
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from aws_env import SG_ID, SUBNET_ID, TARGET_PRIVATE_IP  # noqa: E402
-from probe_llq_support import (  # noqa: E402
-    aws,
-    console_once,
-    screenshot_text,
-    wait_ip_free,
-    wait_state,
+from aws_env import (  # noqa: E402
+    AWS_REGION,
+    SG_ID,
+    SUBNET_ID,
+    TARGET_PRIVATE_IP,
 )
+from probe_llq_support import aws, wait_ip_free, wait_state  # noqa: E402
 from run_ec2_verification import (  # noqa: E402
     create_bootable_disk,
     register_ami,
@@ -53,11 +57,83 @@ MARKER = "offload:"
 DATE_STR = time.strftime("%Y-%d-%m")
 
 
-def capture(iid, marker, limit=240):
+def console_once(iid):
+    """One get-console-output sample. Return text, or '' on failure.
+
+    Decode with errors="replace". The serial buffer can hold bytes the
+    console driver emits between lines, and strict UTF-8 decoding
+    crashed one sweep. [Ticket 50409718fd]
+    """
+    p = subprocess.run(
+        [
+            "aws",
+            "ec2",
+            "get-console-output",
+            "--instance-id",
+            iid,
+            "--latest",
+            "--region",
+            AWS_REGION,
+            "--query",
+            "Output",
+            "--output",
+            "text",
+        ],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=120,
+    )
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def screenshot_text(iid):
+    """One get-console-screenshot sample, OCR'd. Text or '' on failure.
+
+    Catch every error. A failed OCR must not stop the probe: the
+    console path is primary on Nitro v2/v3. [Ticket 50409718fd]
+    """
+    try:
+        rc, out, _ = aws(
+            [
+                "ec2",
+                "get-console-screenshot",
+                "--instance-id",
+                iid,
+                "--query",
+                "ScreenshotData",
+                "--output",
+                "text",
+            ],
+            timeout=180,
+        )
+        if rc != 0 or not out:
+            return ""
+        png = base64.b64decode(out)
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+            f.write(png)
+            png_path = f.name
+        try:
+            p = subprocess.run(
+                ["tesseract", png_path, "-", "--psm", "6"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=60,
+            )
+            return p.stdout if p.returncode == 0 else ""
+        finally:
+            os.unlink(png_path)
+    except Exception:
+        return ""
+
+
+def capture(iid, marker, limit=300):
     """Poll until the marker shows or time runs out.
 
     Return (text, source). The console path is primary on Nitro v2/v3.
-    The screenshot path is the fallback when the console posts nothing.
+    The console posts minutes after boot there, so keep polling it.
+    The screenshot path only runs while the console posts nothing.
     """
     start = time.time()
     best_console = ""
@@ -68,7 +144,7 @@ def capture(iid, marker, limit=240):
             best_console = con
             if marker in con:
                 return con, "console"
-        else:
+        elif not best_shot:
             shot = screenshot_text(iid)
             if shot:
                 best_shot = shot
@@ -126,30 +202,37 @@ def probe(ami, itype):
     iid = out.strip()
     result["instance_id"] = iid
     print(f"[PROBE] {itype}: launched {iid}")
-    if wait_state(iid, "running") != "running":
-        print(f"[PROBE] {itype}: never reached running")
-        result["verdict"] = "launch-fail"
-    else:
-        text, source = capture(iid, MARKER)
-        result["source"] = source
-        picked = extract(text)
-        if "offload_line" in picked:
-            result["offload_line"] = picked["offload_line"]
-            result["llq_lines"] = picked.get("llq_lines", [])
-            result["verdict"] = "captured"
-        elif text:
-            result["verdict"] = f"no-offload-line({source},{len(text)}B)"
+    try:
+        if wait_state(iid, "running") != "running":
+            print(f"[PROBE] {itype}: never reached running")
+            result["verdict"] = "launch-fail"
         else:
-            result["verdict"] = "no-console"
-        result["console"] = text
-        print(f"[PROBE] {itype}: {result['verdict']} source={source}")
-        for line in picked.get("llq_lines", []):
-            print(f"[CONSOLE] {itype}: {line}")
-        if "offload_line" in picked:
-            print(f"[CONSOLE] {itype}: {picked['offload_line']}")
-    aws(["ec2", "terminate-instances", "--instance-ids", iid])
-    wait_state(iid, "terminated")
-    print(f"[PROBE] {itype}: terminated {iid}")
+            try:
+                text, source = capture(iid, MARKER)
+            except Exception as cap_exc:
+                print(f"[PROBE] {itype}: capture failed: {cap_exc}")
+                result["verdict"] = "capture-fail"
+                text, source = "", ""
+            result["source"] = source
+            picked = extract(text)
+            if "offload_line" in picked:
+                result["offload_line"] = picked["offload_line"]
+                result["llq_lines"] = picked.get("llq_lines", [])
+                result["verdict"] = "captured"
+            elif text:
+                result["verdict"] = f"no-offload-line({source},{len(text)}B)"
+            result["console"] = text
+            print(f"[PROBE] {itype}: {result['verdict']} source={source}")
+            for line in picked.get("llq_lines", []):
+                print(f"[CONSOLE] {itype}: {line}")
+            if "offload_line" in picked:
+                print(f"[CONSOLE] {itype}: {picked['offload_line']}")
+    finally:
+        # Teardown runs no matter how the capture ended. A crash must
+        # not leave an instance billing. [Ticket 50409718fd]
+        aws(["ec2", "terminate-instances", "--instance-ids", iid])
+        wait_state(iid, "terminated")
+        print(f"[PROBE] {itype}: terminated {iid}")
     return result
 
 
