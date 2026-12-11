@@ -57,6 +57,32 @@ enum ena_admin_os_type {
 #define ENA_INIT_DRIVER_MODULE_TYPE 0
 #define ENA_INIT_ENA_SPEC_VERSION 2
 
+/* Host info feature bits (reference/ena_admin_defs.h,
+ * ENA_ADMIN_HOST_INFO_* masks). The spec header defines these six. */
+#define ENA_ADMIN_HOST_INFO_RX_OFFSET_MASK (1u << 1)
+#define ENA_ADMIN_HOST_INFO_INTERRUPT_MODERATION_MASK (1u << 2)
+#define ENA_ADMIN_HOST_INFO_RX_BUF_MIRRORING_MASK (1u << 3)
+#define ENA_ADMIN_HOST_INFO_RSS_CONFIGURABLE_FUNCTION_KEY_MASK (1u << 4)
+#define ENA_ADMIN_HOST_INFO_RX_PAGE_REUSE_MASK (1u << 6)
+#define ENA_ADMIN_HOST_INFO_PHC_MASK (1u << 8)
+
+/* Linux-style identity values, used when
+ * CONFIG_LIBENA_HOST_INFO_LINUX_IDENTITY is on. The upstream Linux
+ * driver reports os_type LINUX, module type 'g' in driver_version, a
+ * kernel version string, and the host feature bits. The device may
+ * size its reported feature words by this identity. [Ticket
+ * 50409718fd] */
+#define ENA_INIT_LINUX_IDENTITY_MODULE_TYPE 'g'
+#define ENA_INIT_LINUX_IDENTITY_KERNEL_STR "6.1.0"
+#define ENA_INIT_LINUX_IDENTITY_KERNEL_VER ((6u << 16) | (1u << 8) | 0u)
+#define ENA_INIT_LINUX_IDENTITY_FEATURES                                       \
+	(ENA_ADMIN_HOST_INFO_RX_OFFSET_MASK |                                  \
+	 ENA_ADMIN_HOST_INFO_INTERRUPT_MODERATION_MASK |                       \
+	 ENA_ADMIN_HOST_INFO_RX_BUF_MIRRORING_MASK |                           \
+	 ENA_ADMIN_HOST_INFO_RSS_CONFIGURABLE_FUNCTION_KEY_MASK |              \
+	 ENA_ADMIN_HOST_INFO_RX_PAGE_REUSE_MASK |                              \
+	 ENA_ADMIN_HOST_INFO_PHC_MASK)
+
 /* Pack the driver version into the u32 field (reference bit layout). */
 #define ENA_INIT_PACK_DRIVER_VERSION(major, minor, sub, module)                \
 	(((uint32_t)(major) & 0xFFu) | (((uint32_t)(minor) & 0xFFu) << 8) |    \

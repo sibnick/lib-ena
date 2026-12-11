@@ -72,4 +72,16 @@ config LIBENA_VERBOSE_STATS
 	  Print the per-queue TX and RX packet and byte counters to the
 	  console every N received packets. This verifies that traffic is
 	  spread over all ENA queue pairs. Off by default.
+
+config LIBENA_HOST_INFO_LINUX_IDENTITY
+	bool "ena: report a Linux-style driver identity in SET_HOST_INFO"
+	default n
+	help
+	  Experiment switch. The device sizes the feature words it
+	  reports by the guest identity. With this option the driver
+	  reports os_type LINUX, module type g in driver_version, a
+	  plausible kernel version string, and the host feature bits the
+	  spec header defines, like the upstream Linux driver. With it
+	  off the driver keeps the DPDK identity. Turn it on only for
+	  capability probe runs. [Ticket 50409718fd]
 endif
