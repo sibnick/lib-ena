@@ -27,13 +27,25 @@ import re
 import csv
 from pathlib import Path
 
-from aws_env import (AWS_REGION, INSTANCE_TYPE, SMOKE_CLIENT_TYPE, SUBNET_ID, SG_ID, UBUNTU_AMI, GATEWAY_IP, NETMASK, TARGET_PRIVATE_IP, CLIENT_PRIVATE_IP,
+from aws_env import (
+    AWS_REGION,
+    INSTANCE_TYPE,
+    SMOKE_CLIENT_TYPE,
+    SUBNET_ID,
+    SG_ID,
+    UBUNTU_AMI,
+    GATEWAY_IP,
+    NETMASK,
+    TARGET_PRIVATE_IP,
+    CLIENT_PRIVATE_IP,
 )
 from aws_env import summary as aws_settings
+
 BLOCK_SIZE = 524288  # 512 KiB EBS direct block size
 
+
 def run_cmd(cmd, check=True, capture=True):
-    cmd_str = ' '.join(cmd) if isinstance(cmd, list) else cmd
+    cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
     print(f"[CMD] {cmd_str}")
     res = subprocess.run(
         cmd,
@@ -41,9 +53,10 @@ def run_cmd(cmd, check=True, capture=True):
         check=check,
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
-        text=True
+        text=True,
     )
     return res.stdout.strip() if capture and res.stdout else ""
+
 
 def create_bootable_disk(kernel_path, sample_dir):
     print("==================================================")
@@ -56,6 +69,7 @@ def create_bootable_disk(kernel_path, sample_dir):
     grub_dir.mkdir(parents=True, exist_ok=True)
 
     import shutil
+
     shutil.copy(kernel_path, boot_dir / "unikraft.bin")
 
     for f in Path("/usr/lib/grub/i386-pc").glob("*.mod"):
@@ -63,7 +77,7 @@ def create_bootable_disk(kernel_path, sample_dir):
     for f in Path("/usr/lib/grub/i386-pc").glob("*.lst"):
         shutil.copy(f, grub_dir)
 
-    cidr = sum(bin(int(x)).count('1') for x in NETMASK.split('.'))
+    cidr = sum(bin(int(x)).count("1") for x in NETMASK.split("."))
     grub_cfg = f"""set default=0
 set timeout=0
 
@@ -100,18 +114,32 @@ menuentry "Unikraft HTTP Hello World (AWS ENA)" {{
             dst.write(chunk)
 
     core_img = build_dir / "core.img"
-    run_cmd([
-        "grub-mkimage", "-O", "i386-pc", "-o", str(core_img),
-        "-p", "(hd0,msdos1)/boot/grub",
-        "biosdisk", "part_msdos", "ext2", "multiboot", "normal", "configfile", "serial", "terminfo"
-    ])
+    run_cmd(
+        [
+            "grub-mkimage",
+            "-O",
+            "i386-pc",
+            "-o",
+            str(core_img),
+            "-p",
+            "(hd0,msdos1)/boot/grub",
+            "biosdisk",
+            "part_msdos",
+            "ext2",
+            "multiboot",
+            "normal",
+            "configfile",
+            "serial",
+            "terminfo",
+        ]
+    )
 
     with open("/usr/lib/grub/i386-pc/boot.img", "rb") as f:
         boot = bytearray(f.read())
     with open(core_img, "rb") as f:
         core = f.read()
 
-    boot[0x1f4:0x1f8] = struct.pack("<I", 1)
+    boot[0x1F4:0x1F8] = struct.pack("<I", 1)
 
     with open(disk_raw, "r+b") as dst:
         dst.seek(0)
@@ -119,21 +147,32 @@ menuentry "Unikraft HTTP Hello World (AWS ENA)" {{
         dst.seek(512)
         dst.write(core)
 
-    print(f"[SUCCESS] Bootable disk image ready at {disk_raw} ({disk_raw.stat().st_size} bytes)")
+    print(
+        f"[SUCCESS] Bootable disk image ready at {disk_raw} ({disk_raw.stat().st_size} bytes)"
+    )
     return disk_raw
+
 
 def upload_ebs_snapshot(disk_raw, sample_dir):
     print("==================================================")
     print("Step 2: Uploading Disk to EBS Snapshot via EBS Direct API...")
     print("==================================================")
     desc = f"Unikraft-ENA-httpreply-mc-{int(time.time())}"
-    start_out = run_cmd([
-        "aws", "ebs", "start-snapshot",
-        "--volume-size", "1",
-        "--description", desc,
-        "--region", AWS_REGION,
-        "--output", "json"
-    ])
+    start_out = run_cmd(
+        [
+            "aws",
+            "ebs",
+            "start-snapshot",
+            "--volume-size",
+            "1",
+            "--description",
+            desc,
+            "--region",
+            AWS_REGION,
+            "--output",
+            "json",
+        ]
+    )
     start_data = json.loads(start_out)
     snapshot_id = start_data["SnapshotId"]
     print(f"[INFO] Started EBS Snapshot: {snapshot_id}")
@@ -160,44 +199,75 @@ def upload_ebs_snapshot(disk_raw, sample_dir):
             block_file = sample_dir / f"build/block_{block_idx}.bin"
             block_file.write_bytes(data)
 
-            run_cmd([
-                "aws", "ebs", "put-snapshot-block",
-                "--snapshot-id", snapshot_id,
-                "--block-index", str(block_idx),
-                "--block-data", str(block_file),
-                "--data-length", str(BLOCK_SIZE),
-                "--checksum", csum_b64,
-                "--checksum-algorithm", "SHA256",
-                "--region", AWS_REGION,
-                "--output", "json"
-            ])
+            run_cmd(
+                [
+                    "aws",
+                    "ebs",
+                    "put-snapshot-block",
+                    "--snapshot-id",
+                    snapshot_id,
+                    "--block-index",
+                    str(block_idx),
+                    "--block-data",
+                    str(block_file),
+                    "--data-length",
+                    str(BLOCK_SIZE),
+                    "--checksum",
+                    csum_b64,
+                    "--checksum-algorithm",
+                    "SHA256",
+                    "--region",
+                    AWS_REGION,
+                    "--output",
+                    "json",
+                ]
+            )
             block_file.unlink()
             changed_blocks += 1
 
-    print(f"[INFO] Completing EBS snapshot {snapshot_id} (total changed blocks: {changed_blocks})...")
-    run_cmd([
-        "aws", "ebs", "complete-snapshot",
-        "--snapshot-id", snapshot_id,
-        "--changed-blocks-count", str(changed_blocks),
-        "--region", AWS_REGION,
-        "--output", "json"
-    ])
+    print(
+        f"[INFO] Completing EBS snapshot {snapshot_id} (total changed blocks: {changed_blocks})..."
+    )
+    run_cmd(
+        [
+            "aws",
+            "ebs",
+            "complete-snapshot",
+            "--snapshot-id",
+            snapshot_id,
+            "--changed-blocks-count",
+            str(changed_blocks),
+            "--region",
+            AWS_REGION,
+            "--output",
+            "json",
+        ]
+    )
 
     print("[INFO] Waiting for snapshot state to become 'completed'...")
     while True:
-        snap_out = run_cmd([
-            "aws", "ec2", "describe-snapshots",
-            "--snapshot-ids", snapshot_id,
-            "--region", AWS_REGION,
-            "--query", "Snapshots[0].State",
-            "--output", "text"
-        ])
+        snap_out = run_cmd(
+            [
+                "aws",
+                "ec2",
+                "describe-snapshots",
+                "--snapshot-ids",
+                snapshot_id,
+                "--region",
+                AWS_REGION,
+                "--query",
+                "Snapshots[0].State",
+                "--output",
+                "text",
+            ]
+        )
         if snap_out == "completed":
             print(f"[SUCCESS] Snapshot {snapshot_id} is completed!")
             break
         time.sleep(3)
 
     return snapshot_id
+
 
 def register_ami(snapshot_id):
     print("==================================================")
@@ -211,35 +281,60 @@ def register_ami(snapshot_id):
                 "SnapshotId": snapshot_id,
                 "VolumeSize": 1,
                 "VolumeType": "gp3",
-                "DeleteOnTermination": True
-            }
+                "DeleteOnTermination": True,
+            },
         }
     ]
 
-    reg_out = run_cmd([
-        "aws", "ec2", "register-image",
-        "--name", ami_name,
-        "--description", "Unikraft httpreply-mc Server with Native AWS ENA Driver",
-        "--architecture", "x86_64",
-        "--virtualization-type", "hvm",
-        "--root-device-name", "/dev/sda1",
-        "--ena-support",
-        "--block-device-mappings", json.dumps(block_device_mapping),
-        "--region", AWS_REGION,
-        "--output", "json"
-    ])
+    reg_out = run_cmd(
+        [
+            "aws",
+            "ec2",
+            "register-image",
+            "--name",
+            ami_name,
+            "--description",
+            "Unikraft httpreply-mc Server with Native AWS ENA Driver",
+            "--architecture",
+            "x86_64",
+            "--virtualization-type",
+            "hvm",
+            "--root-device-name",
+            "/dev/sda1",
+            "--ena-support",
+            # The GRUB disk is BIOS/MBR. Pin the boot mode so Nitro v4+
+            # hosts do not pick UEFI by default and fail to boot the disk.
+            # [Ticket 270874160b]
+            "--boot-mode",
+            "legacy-bios",
+            "--block-device-mappings",
+            json.dumps(block_device_mapping),
+            "--region",
+            AWS_REGION,
+            "--output",
+            "json",
+        ]
+    )
     ami_id = json.loads(reg_out)["ImageId"]
     print(f"[SUCCESS] AMI Registered: {ami_id} ({ami_name})")
 
     print("[INFO] Waiting for AMI state to become 'available'...")
     while True:
-        state = run_cmd([
-            "aws", "ec2", "describe-images",
-            "--image-ids", ami_id,
-            "--region", AWS_REGION,
-            "--query", "Images[0].State",
-            "--output", "text"
-        ])
+        state = run_cmd(
+            [
+                "aws",
+                "ec2",
+                "describe-images",
+                "--image-ids",
+                ami_id,
+                "--region",
+                AWS_REGION,
+                "--query",
+                "Images[0].State",
+                "--output",
+                "text",
+            ]
+        )
         if state == "available":
             print(f"[SUCCESS] AMI {ami_id} is available!")
             break
@@ -247,15 +342,24 @@ def register_ami(snapshot_id):
 
     return ami_id
 
+
 def wait_for_ip_free(ip):
     while True:
-        enis = run_cmd([
-            "aws", "ec2", "describe-network-interfaces",
-            "--filters", f"Name=addresses.private-ip-address,Values={ip}",
-            "--query", "NetworkInterfaces[].NetworkInterfaceId",
-            "--region", AWS_REGION,
-            "--output", "json"
-        ])
+        enis = run_cmd(
+            [
+                "aws",
+                "ec2",
+                "describe-network-interfaces",
+                "--filters",
+                f"Name=addresses.private-ip-address,Values={ip}",
+                "--query",
+                "NetworkInterfaces[].NetworkInterfaceId",
+                "--region",
+                AWS_REGION,
+                "--output",
+                "json",
+            ]
+        )
         eni_list = json.loads(enis) if enis else []
         if not eni_list:
             print(f"[SUCCESS] IP {ip} is free!")
@@ -263,35 +367,56 @@ def wait_for_ip_free(ip):
         print(f"[INFO] IP {ip} is still bound to ENIs {eni_list}, waiting 5s...")
         time.sleep(5)
 
+
 def launch_target_instance(ami_id):
     print("==================================================")
     print(f"Step 4: Launching Unikraft Target Instance ({INSTANCE_TYPE})...")
     print("==================================================")
     wait_for_ip_free(TARGET_PRIVATE_IP)
-    launch_out = run_cmd([
-        "aws", "ec2", "run-instances",
-        "--image-id", ami_id,
-        "--instance-type", INSTANCE_TYPE,
-        "--security-group-ids", SG_ID,
-        "--subnet-id", SUBNET_ID,
-        "--private-ip-address", TARGET_PRIVATE_IP,
-        "--count", "1",
-        "--tag-specifications", "ResourceType=instance,Tags=[{Key=Name,Value=unikraft-mc-target}]",
-        "--region", AWS_REGION,
-        "--output", "json"
-    ])
+    launch_out = run_cmd(
+        [
+            "aws",
+            "ec2",
+            "run-instances",
+            "--image-id",
+            ami_id,
+            "--instance-type",
+            INSTANCE_TYPE,
+            "--security-group-ids",
+            SG_ID,
+            "--subnet-id",
+            SUBNET_ID,
+            "--private-ip-address",
+            TARGET_PRIVATE_IP,
+            "--count",
+            "1",
+            "--tag-specifications",
+            "ResourceType=instance,Tags=[{Key=Name,Value=unikraft-mc-target}]",
+            "--region",
+            AWS_REGION,
+            "--output",
+            "json",
+        ]
+    )
     instance_id = json.loads(launch_out)["Instances"][0]["InstanceId"]
     print(f"[SUCCESS] Launched Unikraft Target: {instance_id}")
 
     print("[INFO] Waiting for target to become 'running'...")
     while True:
         try:
-            inst_desc = run_cmd([
-                "aws", "ec2", "describe-instances",
-                "--instance-ids", instance_id,
-                "--region", AWS_REGION,
-                "--output", "json"
-            ])
+            inst_desc = run_cmd(
+                [
+                    "aws",
+                    "ec2",
+                    "describe-instances",
+                    "--instance-ids",
+                    instance_id,
+                    "--region",
+                    AWS_REGION,
+                    "--output",
+                    "json",
+                ]
+            )
             inst = json.loads(inst_desc)["Reservations"][0]["Instances"][0]
             state = inst["State"]["Name"]
             public_ip = inst.get("PublicIpAddress", "")
@@ -300,53 +425,86 @@ def launch_target_instance(ami_id):
             time.sleep(3)
             continue
         if state == "running" and public_ip:
-            print(f"[SUCCESS] Target is RUNNING! Public IP: {public_ip}, Private IP: {TARGET_PRIVATE_IP}")
+            print(
+                f"[SUCCESS] Target is RUNNING! Public IP: {public_ip}, Private IP: {TARGET_PRIVATE_IP}"
+            )
             return instance_id, public_ip
         time.sleep(3)
+
 
 def repair_public_ip(instance_id):
     print("==================================================")
     print("Step 4b: Repairing stale public IP association...")
     print("==================================================")
-    desc_out = run_cmd([
-        "aws", "ec2", "describe-instances",
-        "--instance-ids", instance_id,
-        "--region", AWS_REGION,
-        "--output", "json"
-    ])
+    desc_out = run_cmd(
+        [
+            "aws",
+            "ec2",
+            "describe-instances",
+            "--instance-ids",
+            instance_id,
+            "--region",
+            AWS_REGION,
+            "--output",
+            "json",
+        ]
+    )
     inst = json.loads(desc_out)["Reservations"][0]["Instances"][0]
     old_ip = inst.get("PublicIpAddress", "")
     if old_ip:
         try:
-            run_cmd([
-                "aws", "ec2", "disassociate-address",
-                "--public-ip", old_ip,
-                "--region", AWS_REGION,
-                "--output", "json"
-            ])
+            run_cmd(
+                [
+                    "aws",
+                    "ec2",
+                    "disassociate-address",
+                    "--public-ip",
+                    old_ip,
+                    "--region",
+                    AWS_REGION,
+                    "--output",
+                    "json",
+                ]
+            )
             print(f"[INFO] Disassociated stale auto public IP {old_ip}")
         except Exception as e:
             print(f"[INFO] Disassociate of {old_ip} reported: {e}")
     time.sleep(5)
-    alloc_out = run_cmd([
-        "aws", "ec2", "allocate-address",
-        "--domain", "vpc",
-        "--region", AWS_REGION,
-        "--output", "json"
-    ])
+    alloc_out = run_cmd(
+        [
+            "aws",
+            "ec2",
+            "allocate-address",
+            "--domain",
+            "vpc",
+            "--region",
+            AWS_REGION,
+            "--output",
+            "json",
+        ]
+    )
     alloc = json.loads(alloc_out)
     allocation_id = alloc["AllocationId"]
     new_ip = alloc.get("PublicIp", "")
-    run_cmd([
-        "aws", "ec2", "associate-address",
-        "--allocation-id", allocation_id,
-        "--instance-id", instance_id,
-        "--allow-reassociation",
-        "--region", AWS_REGION,
-        "--output", "json"
-    ])
+    run_cmd(
+        [
+            "aws",
+            "ec2",
+            "associate-address",
+            "--allocation-id",
+            allocation_id,
+            "--instance-id",
+            instance_id,
+            "--allow-reassociation",
+            "--region",
+            AWS_REGION,
+            "--output",
+            "json",
+        ]
+    )
     print(f"[SUCCESS] Fresh EIP {new_ip} ({allocation_id}) associated to {instance_id}")
     return new_ip, allocation_id
+
 
 def launch_client_instance():
     print("==================================================")
@@ -426,37 +584,61 @@ echo "SWEEP1_DONE $(date)" | tee -a /root/wrk_sweep.log /root/diag.txt
 echo "ALL_DONE $(date)" | tee -a /root/wrk_sweep.log /root/diag.txt
 """
 
-    launch_out = run_cmd([
-        "aws", "ec2", "run-instances",
-        "--image-id", UBUNTU_AMI,
-        "--instance-type", INSTANCE_TYPE,
-        "--security-group-ids", SG_ID,
-        "--subnet-id", SUBNET_ID,
-        "--private-ip-address", CLIENT_PRIVATE_IP,
-        "--user-data", user_data,
-        "--count", "1",
-        "--tag-specifications", "ResourceType=instance,Tags=[{Key=Name,Value=wrk-mc-client}]",
-        "--region", AWS_REGION,
-        "--output", "json"
-    ])
+    launch_out = run_cmd(
+        [
+            "aws",
+            "ec2",
+            "run-instances",
+            "--image-id",
+            UBUNTU_AMI,
+            "--instance-type",
+            INSTANCE_TYPE,
+            "--security-group-ids",
+            SG_ID,
+            "--subnet-id",
+            SUBNET_ID,
+            "--private-ip-address",
+            CLIENT_PRIVATE_IP,
+            "--user-data",
+            user_data,
+            "--count",
+            "1",
+            "--tag-specifications",
+            "ResourceType=instance,Tags=[{Key=Name,Value=wrk-mc-client}]",
+            "--region",
+            AWS_REGION,
+            "--output",
+            "json",
+        ]
+    )
     instance_id = json.loads(launch_out)["Instances"][0]["InstanceId"]
     print(f"[SUCCESS] Launched Client Instance: {instance_id}")
 
     print("[INFO] Waiting for client to become 'running'...")
     while True:
-        inst_desc = run_cmd([
-            "aws", "ec2", "describe-instances",
-            "--instance-ids", instance_id,
-            "--region", AWS_REGION,
-            "--output", "json"
-        ])
+        inst_desc = run_cmd(
+            [
+                "aws",
+                "ec2",
+                "describe-instances",
+                "--instance-ids",
+                instance_id,
+                "--region",
+                AWS_REGION,
+                "--output",
+                "json",
+            ]
+        )
         inst = json.loads(inst_desc)["Reservations"][0]["Instances"][0]
         state = inst["State"]["Name"]
         public_ip = inst.get("PublicIpAddress", "")
         if state == "running" and public_ip:
-            print(f"[SUCCESS] Client is RUNNING! Public IP: {public_ip}, Private IP: {CLIENT_PRIVATE_IP}")
+            print(
+                f"[SUCCESS] Client is RUNNING! Public IP: {public_ip}, Private IP: {CLIENT_PRIVATE_IP}"
+            )
             return instance_id, public_ip
         time.sleep(3)
+
 
 def launch_smoke_client_instance():
     """
@@ -542,31 +724,52 @@ echo "SMOKE_DONE $(date)" >> /root/diag.txt
 echo "ALL_DONE $(date)" >> /root/diag.txt
 """
 
-    launch_out = run_cmd([
-        "aws", "ec2", "run-instances",
-        "--image-id", UBUNTU_AMI,
-        "--instance-type", SMOKE_CLIENT_TYPE,
-        "--security-group-ids", SG_ID,
-        "--subnet-id", SUBNET_ID,
-        "--private-ip-address", CLIENT_PRIVATE_IP,
-        "--user-data", user_data,
-        "--count", "1",
-        "--tag-specifications", "ResourceType=instance,Tags=[{Key=Name,Value=smoke-mc-client}]",
-        "--region", AWS_REGION,
-        "--output", "json"
-    ])
+    launch_out = run_cmd(
+        [
+            "aws",
+            "ec2",
+            "run-instances",
+            "--image-id",
+            UBUNTU_AMI,
+            "--instance-type",
+            SMOKE_CLIENT_TYPE,
+            "--security-group-ids",
+            SG_ID,
+            "--subnet-id",
+            SUBNET_ID,
+            "--private-ip-address",
+            CLIENT_PRIVATE_IP,
+            "--user-data",
+            user_data,
+            "--count",
+            "1",
+            "--tag-specifications",
+            "ResourceType=instance,Tags=[{Key=Name,Value=smoke-mc-client}]",
+            "--region",
+            AWS_REGION,
+            "--output",
+            "json",
+        ]
+    )
     instance_id = json.loads(launch_out)["Instances"][0]["InstanceId"]
     print(f"[SUCCESS] Launched check client: {instance_id}")
 
     print("[INFO] Waiting for the check client to become 'running'...")
     while True:
         try:
-            inst_desc = run_cmd([
-                "aws", "ec2", "describe-instances",
-                "--instance-ids", instance_id,
-                "--region", AWS_REGION,
-                "--output", "json"
-            ])
+            inst_desc = run_cmd(
+                [
+                    "aws",
+                    "ec2",
+                    "describe-instances",
+                    "--instance-ids",
+                    instance_id,
+                    "--region",
+                    AWS_REGION,
+                    "--output",
+                    "json",
+                ]
+            )
             inst = json.loads(inst_desc)["Reservations"][0]["Instances"][0]
             state = inst["State"]["Name"]
             public_ip = inst.get("PublicIpAddress", "")
@@ -575,9 +778,12 @@ echo "ALL_DONE $(date)" >> /root/diag.txt
             time.sleep(3)
             continue
         if state == "running" and public_ip:
-            print(f"[SUCCESS] Client is RUNNING! Public IP: {public_ip}, Private IP: {CLIENT_PRIVATE_IP}")
+            print(
+                f"[SUCCESS] Client is RUNNING! Public IP: {public_ip}, Private IP: {CLIENT_PRIVATE_IP}"
+            )
             return instance_id, public_ip
         time.sleep(3)
+
 
 def parse_wrk_file(content):
     data = {
@@ -591,7 +797,7 @@ def parse_wrk_file(content):
         "p50_ms": 0.0,
         "p75_ms": 0.0,
         "p90_ms": 0.0,
-        "p99_ms": 0.0
+        "p99_ms": 0.0,
     }
     req_match = re.search(r"Requests/sec:\s+([\d\.]+)", content)
     if req_match:
@@ -601,19 +807,27 @@ def parse_wrk_file(content):
     if tx_match:
         val = float(tx_match.group(1))
         unit = tx_match.group(2)
-        if unit == "MB": val *= 1024.0
-        elif unit == "GB": val *= 1024.0 * 1024.0
+        if unit == "MB":
+            val *= 1024.0
+        elif unit == "GB":
+            val *= 1024.0 * 1024.0
         data["transfer_kb_sec"] = val
 
     def to_ms(v, u):
         v = float(v)
-        if u == "us": return v / 1000.0
-        if u == "ms": return v
-        if u == "s": return v * 1000.0
-        if u == "m": return v * 60000.0
+        if u == "us":
+            return v / 1000.0
+        if u == "ms":
+            return v
+        if u == "s":
+            return v * 1000.0
+        if u == "m":
+            return v * 60000.0
         return v
 
-    lat_match = re.search(r"Latency\s+([\d\.]+)(\w+)\s+([\d\.]+)(\w+)\s+([\d\.]+)(\w+)", content)
+    lat_match = re.search(
+        r"Latency\s+([\d\.]+)(\w+)\s+([\d\.]+)(\w+)\s+([\d\.]+)(\w+)", content
+    )
     if lat_match:
         data["latency_avg_ms"] = to_ms(lat_match.group(1), lat_match.group(2))
         data["latency_stdev_ms"] = to_ms(lat_match.group(3), lat_match.group(4))
@@ -628,22 +842,29 @@ def parse_wrk_file(content):
     if tot_match:
         data["total_requests"] = int(tot_match.group(1))
 
-    err_match = re.search(r"Socket errors:\s+connect\s+(\d+),\s+read\s+(\d+),\s+write\s+(\d+),\s+timeout\s+(\d+)", content)
+    err_match = re.search(
+        r"Socket errors:\s+connect\s+(\d+),\s+read\s+(\d+),\s+write\s+(\d+),\s+timeout\s+(\d+)",
+        content,
+    )
     if err_match:
         data["socket_errors"] = sum(int(err_match.group(i)) for i in range(1, 5))
 
     return data
 
+
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Deploy httpreply-mc on EC2, check it answers HTTP, and measure it.")
+        description="Deploy httpreply-mc on EC2, check it answers HTTP, and measure it."
+    )
     parser.add_argument(
         "--smoke",
         action="store_true",
         help="Boot the target, fetch three pages from a small client, run the "
-             "TFB validator and one short wrk sanity run per endpoint, collect "
-             "the console, then tear down. No concurrency sweep and no CSV output.")
+        "TFB validator and one short wrk sanity run per endpoint, collect "
+        "the console, then tear down. No concurrency sweep and no CSV output.",
+    )
     return parser.parse_args()
+
 
 def main():
     args = parse_args()
@@ -676,19 +897,30 @@ def main():
         # logs scroll out of the 64 KB console ring once the heartbeat
         # loop runs, so grab the ring now, before the benchmark.
         try:
-            print("[INFO] Waiting 45s for boot/probe logs (console API lag), then capturing console...")
+            print(
+                "[INFO] Waiting 45s for boot/probe logs (console API lag), then capturing console..."
+            )
             time.sleep(45)
-            boot_out = run_cmd([
-                "aws", "ec2", "get-console-output",
-                "--instance-id", target_id,
-                "--latest",
-                "--region", AWS_REGION,
-                "--output", "json",
-            ])
+            boot_out = run_cmd(
+                [
+                    "aws",
+                    "ec2",
+                    "get-console-output",
+                    "--instance-id",
+                    target_id,
+                    "--latest",
+                    "--region",
+                    AWS_REGION,
+                    "--output",
+                    "json",
+                ]
+            )
             boot_text = json.loads(boot_out).get("Output", "")
             boot_path = sample_dir / f"unikraft_console_boot_{date_str}.txt"
             boot_path.write_text(boot_text)
-            print(f"[SUCCESS] Saved {len(boot_text)} bytes of boot console to {boot_path}")
+            print(
+                f"[SUCCESS] Saved {len(boot_text)} bytes of boot console to {boot_path}"
+            )
         except Exception as exc:
             print(f"[WARN] Early boot-console capture failed: {exc}")
 
@@ -702,10 +934,14 @@ def main():
                     body = resp.read().decode("utf-8", "replace").strip()
                     print(f"[INFO] Public IP path answers (diagnostic): {body}")
                 else:
-                    print(f"[INFO] Public IP path answered status {resp.status} (diagnostic).")
+                    print(
+                        f"[INFO] Public IP path answered status {resp.status} (diagnostic)."
+                    )
         except Exception:
             print("[INFO] Public IP path does not answer (expected in this VPC).")
-            print("[INFO] The gate is the client-side curl to the private IP on port 8080.")
+            print(
+                "[INFO] The gate is the client-side curl to the private IP on port 8080."
+            )
 
         if smoke:
             client_id, client_pub_ip = launch_smoke_client_instance()
@@ -723,7 +959,9 @@ def main():
         client_ready = False
         for wait_client in range(60):
             try:
-                with urllib.request.urlopen(f"http://{client_pub_ip}/diag.txt", timeout=3) as resp:
+                with urllib.request.urlopen(
+                    f"http://{client_pub_ip}/diag.txt", timeout=3
+                ) as resp:
                     if resp.status == 200:
                         client_ready = True
                         print("[INFO] Client HTTP server is accessible!")
@@ -744,10 +982,12 @@ def main():
         start_wait = time.time()
         while time.time() - start_wait < monitor_budget:
             try:
-                with urllib.request.urlopen(f"http://{client_pub_ip}/wrk_sweep.log", timeout=3) as resp:
+                with urllib.request.urlopen(
+                    f"http://{client_pub_ip}/wrk_sweep.log", timeout=3
+                ) as resp:
                     curr_log = resp.read().decode("utf-8", errors="replace")
                     if curr_log != last_log:
-                        new_lines = curr_log[len(last_log):]
+                        new_lines = curr_log[len(last_log) :]
                         sys.stdout.write(new_lines)
                         sys.stdout.flush()
                         last_log = curr_log
@@ -755,7 +995,9 @@ def main():
                 pass
 
             try:
-                with urllib.request.urlopen(f"http://{client_pub_ip}/diag.txt", timeout=3) as resp:
+                with urllib.request.urlopen(
+                    f"http://{client_pub_ip}/diag.txt", timeout=3
+                ) as resp:
                     diag = resp.read().decode("utf-8", errors="replace")
                     if "ALL_DONE" in diag:
                         bench_done = True
@@ -773,13 +1015,20 @@ def main():
             if console_poll_count % 12 == 1:
                 poll_n = console_poll_count // 12
                 try:
-                    console_out = run_cmd([
-                        "aws", "ec2", "get-console-output",
-                        "--instance-id", target_id,
-                        "--latest",
-                        "--region", AWS_REGION,
-                        "--output", "json"
-                    ])
+                    console_out = run_cmd(
+                        [
+                            "aws",
+                            "ec2",
+                            "get-console-output",
+                            "--instance-id",
+                            target_id,
+                            "--latest",
+                            "--region",
+                            AWS_REGION,
+                            "--output",
+                            "json",
+                        ]
+                    )
                     cdata = json.loads(console_out)
                     ctext = cdata.get("Output", "")
                     if last_console != "" and ctext == last_console:
@@ -790,9 +1039,13 @@ def main():
                     cpath = sample_dir / f"target_console_poll{poll_n}_{date_str}.txt"
                     cpath.write_text(ctext)
                     last_line = (ctext.rstrip().splitlines() or ["<empty>"])[-1]
-                    print(f"[CONSOLE] poll{poll_n} saved {len(ctext)} bytes; last: {last_line[:200]}")
+                    print(
+                        f"[CONSOLE] poll{poll_n} saved {len(ctext)} bytes; last: {last_line[:200]}"
+                    )
                     if silent_polls >= 3:
-                        print(f"[HANG] Target console silent for 180 s (3 identical polls). Stopping monitor early.")
+                        print(
+                            f"[HANG] Target console silent for 180 s (3 identical polls). Stopping monitor early."
+                        )
                         break
                 except Exception as ce:
                     print(f"[CONSOLE] poll{poll_n} failed: {ce}")
@@ -800,7 +1053,9 @@ def main():
             time.sleep(5)
 
         if not bench_done:
-            print(f"[WARN] The client did not report ALL_DONE within {monitor_budget} s.")
+            print(
+                f"[WARN] The client did not report ALL_DONE within {monitor_budget} s."
+            )
 
         # Download client artifacts
         print("==================================================")
@@ -808,7 +1063,9 @@ def main():
         print("==================================================")
         diag_content = ""
         try:
-            with urllib.request.urlopen(f"http://{client_pub_ip}/diag.txt", timeout=5) as resp:
+            with urllib.request.urlopen(
+                f"http://{client_pub_ip}/diag.txt", timeout=5
+            ) as resp:
                 diag_content = resp.read().decode("utf-8", errors="replace")
                 (sample_dir / "diag.txt").write_text(diag_content)
                 print("[INFO] Downloaded diag.txt")
@@ -819,14 +1076,20 @@ def main():
             smoke_path = sample_dir / f"smoke_diag_{date_str}.txt"
             smoke_path.write_text(diag_content)
             if "SMOKE_DONE" in diag_content:
-                print(f"[SUCCESS] The check client fetched the page. Saved {smoke_path}")
+                print(
+                    f"[SUCCESS] The check client fetched the page. Saved {smoke_path}"
+                )
             else:
-                print(f"[WARN] The check client did not report SMOKE_DONE. Saved {smoke_path}")
+                print(
+                    f"[WARN] The check client did not report SMOKE_DONE. Saved {smoke_path}"
+                )
 
         if not smoke:
             sweep_log_content = ""
             try:
-                with urllib.request.urlopen(f"http://{client_pub_ip}/wrk_sweep.log", timeout=5) as resp:
+                with urllib.request.urlopen(
+                    f"http://{client_pub_ip}/wrk_sweep.log", timeout=5
+                ) as resp:
                     sweep_log_content = resp.read().decode("utf-8", errors="replace")
                     (sample_dir / "wrk_sweep.log").write_text(sweep_log_content)
                     print("[INFO] Downloaded wrk_sweep.log")
@@ -840,7 +1103,9 @@ def main():
             try:
                 for i in range(1, len(concurrencies) + 1):
                     try:
-                        with urllib.request.urlopen(f"http://{client_pub_ip}/cap_{i}.txt", timeout=5) as resp:
+                        with urllib.request.urlopen(
+                            f"http://{client_pub_ip}/cap_{i}.txt", timeout=5
+                        ) as resp:
                             cap = resp.read().decode("utf-8", errors="replace")
                             (sample_dir / f"client_tcpdump_step{i}.txt").write_text(cap)
                             print(f"[INFO] Downloaded client_tcpdump_step{i}.txt")
@@ -851,41 +1116,51 @@ def main():
             for c in concurrencies:
                 fname = f"wrk_s1_c{c}.txt"
                 try:
-                    with urllib.request.urlopen(f"http://{client_pub_ip}/{fname}", timeout=5) as resp:
+                    with urllib.request.urlopen(
+                        f"http://{client_pub_ip}/{fname}", timeout=5
+                    ) as resp:
                         txt = resp.read().decode("utf-8", errors="replace")
                         (sample_dir / fname).write_text(txt)
                         print(f"[INFO] Downloaded {fname}")
                         metrics = parse_wrk_file(txt)
                         metrics["concurrency"] = c
-                        metrics["target"] = "Unikraft Multi-Core (httpreply-mc) [verified]"
+                        metrics["target"] = (
+                            "Unikraft Multi-Core (httpreply-mc) [verified]"
+                        )
                         metrics["url"] = f"http://{TARGET_PRIVATE_IP}:8080/"
                         benchmark_results.append(metrics)
                 except Exception as e:
                     print(f"[WARN] Could not retrieve {fname}: {e}")
-                    benchmark_results.append({
-                        "concurrency": c,
-                        "target": "Unikraft Multi-Core (httpreply-mc) [verified]",
-                        "url": f"http://{TARGET_PRIVATE_IP}:8080/",
-                        "requests_sec": 0.0,
-                        "transfer_kb_sec": 0.0,
-                        "latency_avg_ms": 0.0,
-                        "latency_stdev_ms": 0.0,
-                        "latency_max_ms": 0.0,
-                        "total_requests": 0,
-                        "socket_errors": 0,
-                        "p50_ms": 0.0,
-                        "p75_ms": 0.0,
-                        "p90_ms": 0.0,
-                        "p99_ms": 0.0
-                    })
+                    benchmark_results.append(
+                        {
+                            "concurrency": c,
+                            "target": "Unikraft Multi-Core (httpreply-mc) [verified]",
+                            "url": f"http://{TARGET_PRIVATE_IP}:8080/",
+                            "requests_sec": 0.0,
+                            "transfer_kb_sec": 0.0,
+                            "latency_avg_ms": 0.0,
+                            "latency_stdev_ms": 0.0,
+                            "latency_max_ms": 0.0,
+                            "total_requests": 0,
+                            "socket_errors": 0,
+                            "p50_ms": 0.0,
+                            "p75_ms": 0.0,
+                            "p90_ms": 0.0,
+                            "p99_ms": 0.0,
+                        }
+                    )
 
             # Download the gate-phase packet capture (tcpdump on the client eth0)
             try:
-                with urllib.request.urlopen(f"http://{client_pub_ip}/cap.pcap", timeout=15) as resp:
+                with urllib.request.urlopen(
+                    f"http://{client_pub_ip}/cap.pcap", timeout=15
+                ) as resp:
                     pcap_bytes = resp.read()
                     pcap_path = sample_dir / f"cap_{date_str}.pcap"
                     pcap_path.write_bytes(pcap_bytes)
-                    print(f"[INFO] Downloaded cap.pcap ({len(pcap_bytes)} bytes) -> {pcap_path}")
+                    print(
+                        f"[INFO] Downloaded cap.pcap ({len(pcap_bytes)} bytes) -> {pcap_path}"
+                    )
             except Exception as e:
                 print(f"[WARN] Could not retrieve cap.pcap: {e}")
 
@@ -897,9 +1172,23 @@ def main():
             with open(json_path, "w") as f:
                 json.dump(benchmark_results, f, indent=2)
 
-            csv_fields = ["concurrency", "target", "requests_sec", "latency_avg_ms", "latency_stdev_ms", "latency_max_ms", "transfer_kb_sec", "total_requests", "socket_errors", "p50_ms", "p75_ms", "p90_ms", "p99_ms"]
+            csv_fields = [
+                "concurrency",
+                "target",
+                "requests_sec",
+                "latency_avg_ms",
+                "latency_stdev_ms",
+                "latency_max_ms",
+                "transfer_kb_sec",
+                "total_requests",
+                "socket_errors",
+                "p50_ms",
+                "p75_ms",
+                "p90_ms",
+                "p99_ms",
+            ]
             with open(csv_path, "w", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=csv_fields, extrasaction='ignore')
+                writer = csv.DictWriter(f, fieldnames=csv_fields, extrasaction="ignore")
                 writer.writeheader()
                 for row in benchmark_results:
                     writer.writerow(row)
@@ -909,27 +1198,40 @@ def main():
                 with open(sample_dir / "benchmark_results.json", "w") as f:
                     json.dump(benchmark_results, f, indent=2)
                 with open(sample_dir / "benchmark_results.csv", "w", newline="") as f:
-                    writer = csv.DictWriter(f, fieldnames=csv_fields, extrasaction='ignore')
+                    writer = csv.DictWriter(
+                        f, fieldnames=csv_fields, extrasaction="ignore"
+                    )
                     writer.writeheader()
                     for row in benchmark_results:
                         writer.writerow(row)
-                print(f"[SUCCESS] Updated latest {sample_dir / 'benchmark_results.json'} and {sample_dir / 'benchmark_results.csv'}")
+                print(
+                    f"[SUCCESS] Updated latest {sample_dir / 'benchmark_results.json'} and {sample_dir / 'benchmark_results.csv'}"
+                )
 
         # Capture EC2 console output of Unikraft instance
         print("Waiting 15s for console ring buffer to flush...")
         time.sleep(15)
-        console_out = run_cmd([
-            "aws", "ec2", "get-console-output",
-            "--instance-id", target_id,
-            "--latest",
-            "--region", AWS_REGION,
-            "--output", "json"
-        ])
+        console_out = run_cmd(
+            [
+                "aws",
+                "ec2",
+                "get-console-output",
+                "--instance-id",
+                target_id,
+                "--latest",
+                "--region",
+                AWS_REGION,
+                "--output",
+                "json",
+            ]
+        )
         console_data = json.loads(console_out)
         console_text = console_data.get("Output", "")
         evidence_path = sample_dir / f"unikraft_console_evidence_{date_str}.txt"
         evidence_path.write_text(console_text)
-        print(f"[SUCCESS] Saved {len(console_text)} bytes of console output to {evidence_path}")
+        print(
+            f"[SUCCESS] Saved {len(console_text)} bytes of console output to {evidence_path}"
+        )
 
     finally:
         print("==================================================")
@@ -940,38 +1242,61 @@ def main():
             try:
                 print("[INFO] Fetching console output before teardown...")
                 time.sleep(10)
-                console_out = run_cmd([
-                    "aws", "ec2", "get-console-output",
-                    "--instance-id", target_id,
-                    "--latest",
-                    "--region", AWS_REGION,
-                    "--output", "json"
-                ])
+                console_out = run_cmd(
+                    [
+                        "aws",
+                        "ec2",
+                        "get-console-output",
+                        "--instance-id",
+                        target_id,
+                        "--latest",
+                        "--region",
+                        AWS_REGION,
+                        "--output",
+                        "json",
+                    ]
+                )
                 console_data = json.loads(console_out)
                 console_text = console_data.get("Output", "")
                 if gate_failed:
-                    out_path = sample_dir / f"unikraft_console_evidence_gatefail_{date_str}.txt"
-                    print(f"[GATE] Saving gate-fail evidence to {out_path} (standard evidence file kept as-is)")
+                    out_path = (
+                        sample_dir
+                        / f"unikraft_console_evidence_gatefail_{date_str}.txt"
+                    )
+                    print(
+                        f"[GATE] Saving gate-fail evidence to {out_path} (standard evidence file kept as-is)"
+                    )
                 else:
                     out_path = evidence_path
                 out_path.write_text(console_text)
-                print(f"[SUCCESS] Saved {len(console_text)} bytes of console output to {out_path}")
+                print(
+                    f"[SUCCESS] Saved {len(console_text)} bytes of console output to {out_path}"
+                )
             except Exception as e:
                 print(f"[WARN] Failed to fetch console output: {e}")
 
         instances_to_term = [i for i in [target_id, client_id] if i]
         if instances_to_term:
             print(f"[INFO] Terminating instances: {instances_to_term}")
-            run_cmd(["aws", "ec2", "terminate-instances", "--instance-ids"] + instances_to_term + ["--region", AWS_REGION])
+            run_cmd(
+                ["aws", "ec2", "terminate-instances", "--instance-ids"]
+                + instances_to_term
+                + ["--region", AWS_REGION]
+            )
             print("[INFO] Waiting for instances to terminate...")
             while True:
-                t_desc = run_cmd([
-                    "aws", "ec2", "describe-instances",
-                    "--instance-ids"] + instances_to_term + [
-                    "--query", "Reservations[].Instances[].State.Name",
-                    "--region", AWS_REGION,
-                    "--output", "json"
-                ])
+                t_desc = run_cmd(
+                    ["aws", "ec2", "describe-instances", "--instance-ids"]
+                    + instances_to_term
+                    + [
+                        "--query",
+                        "Reservations[].Instances[].State.Name",
+                        "--region",
+                        AWS_REGION,
+                        "--output",
+                        "json",
+                    ]
+                )
                 states = json.loads(t_desc)
                 if all(s in ("terminated", "shutting-down") for s in states):
                     print("[SUCCESS] All instances terminated.")
@@ -981,20 +1306,61 @@ def main():
         if eip_allocation_id:
             print(f"[INFO] Releasing EIP {eip_allocation_id}")
             try:
-                run_cmd(["aws", "ec2", "disassociate-address", "--allocation-id", eip_allocation_id, "--region", AWS_REGION])
+                run_cmd(
+                    [
+                        "aws",
+                        "ec2",
+                        "disassociate-address",
+                        "--allocation-id",
+                        eip_allocation_id,
+                        "--region",
+                        AWS_REGION,
+                    ]
+                )
             except Exception as e:
                 print(f"[INFO] EIP disassociate reported: {e}")
-            run_cmd(["aws", "ec2", "release-address", "--allocation-id", eip_allocation_id, "--region", AWS_REGION])
+            run_cmd(
+                [
+                    "aws",
+                    "ec2",
+                    "release-address",
+                    "--allocation-id",
+                    eip_allocation_id,
+                    "--region",
+                    AWS_REGION,
+                ]
+            )
 
         if ami_id:
             print(f"[INFO] Deregistering AMI: {ami_id}")
-            run_cmd(["aws", "ec2", "deregister-image", "--image-id", ami_id, "--region", AWS_REGION])
+            run_cmd(
+                [
+                    "aws",
+                    "ec2",
+                    "deregister-image",
+                    "--image-id",
+                    ami_id,
+                    "--region",
+                    AWS_REGION,
+                ]
+            )
 
         if snapshot_id:
             print(f"[INFO] Deleting EBS Snapshot: {snapshot_id}")
-            run_cmd(["aws", "ec2", "delete-snapshot", "--snapshot-id", snapshot_id, "--region", AWS_REGION])
+            run_cmd(
+                [
+                    "aws",
+                    "ec2",
+                    "delete-snapshot",
+                    "--snapshot-id",
+                    snapshot_id,
+                    "--region",
+                    AWS_REGION,
+                ]
+            )
 
         print("[SUCCESS] Cloud resources successfully torn down!")
+
 
 if __name__ == "__main__":
     main()
