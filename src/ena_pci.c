@@ -275,6 +275,18 @@ static int ena_pci_add_dev(struct pci_device *pdev)
 		ena_info("PCI BAR%d = 0x%08x", b, bar_val);
 	}
 
+	/* A UEFI boot on Nitro v4+ can enumerate the ENA through ECAM
+	 * while firmware leaves its BARs unassigned. A size probe or a
+	 * map of address 0 would then touch random low memory. Refuse
+	 * the device with one clear reason instead. [Ticket f0ce614b47] */
+	if (pci_read_bar(&pdev->addr, 0x10) == 0) {
+		ena_err("probe: BAR0 unassigned on %02x:%02x.%u: firmware gave "
+			"no MMIO address",
+			(unsigned)pdev->addr.bus, (unsigned)pdev->addr.devid,
+			(unsigned)pdev->addr.function);
+		return -ENODEV;
+	}
+
 	bar0_size = (uint32_t)pci_read_bar_size(&pdev->addr, 0x10);
 	if (bar0_size == 0)
 		bar0_size = 0x4000;
