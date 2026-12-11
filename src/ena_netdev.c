@@ -524,7 +524,11 @@ static int ena_netdev_tx_xmit_one(struct ena_ring *ring,
 				  const struct ena_tx_pkt *tx_pkt,
 				  const void *hdr_data, uint16_t *out_req_id)
 {
-	if (ring->is_llq) {
+#if !defined(__Unikraft__) || defined(CONFIG_LIBENA_LLQ)
+	/* The push path builds one descriptor and never emits the TSO
+	 * metadata descriptor. Send a GSO segment on the standard path
+	 * so the two paths agree on it. [Ticket 270874160b] */
+	if (ring->is_llq && !tx_pkt->tso_en) {
 		/* The LLQ push path sends no TSO metadata descriptor.
 		 * A TSO frame on an LLQ ring must not reach the device.
 		 * [Ticket ac1f94c400] */
@@ -539,6 +543,7 @@ static int ena_netdev_tx_xmit_one(struct ena_ring *ring,
 		return ena_llq_tx_push(ring, tx_pkt, hdr_data, hdr_len,
 				       out_req_id);
 	}
+#endif
 
 	{
 		int ret = ena_tx_submit(ring, tx_pkt, out_req_id);

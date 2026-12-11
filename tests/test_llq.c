@@ -165,12 +165,10 @@ static void test_llq_tx_path_bar2(void)
 	ret = ena_init_run(&adapter, 1500);
 	assert(ret == 0);
 
-	/* The init path keeps LLQ off. On EC2 hosts the push path loses
-	 * TX after the queue idles, so init stays on the host SQ path. */
-	assert(adapter.llq_info.enabled == false);
-
-	/* Enable LLQ here to exercise the push path on its own. */
-	assert(ena_llq_negotiate(&adapter) == 0);
+	/* The init path negotiates LLQ by default now. The push-path
+	 * defects that forced the old disable are fixed. [Ticket
+	 * 270874160b] */
+	assert(adapter.llq_info.supported == true);
 	assert(adapter.llq_info.enabled == true);
 	assert(adapter.llq_info.entry_size == 128);
 	assert(adapter.llq_info.header_len == 96);
@@ -248,7 +246,9 @@ static void test_llq_tx_push_direct(void)
 	struct ena_tx_pkt pkt;
 	uint8_t bar2_memory[4096];
 	uint8_t dummy_header[40];
+	uint8_t fake_nb[64];
 	uint16_t req_id;
+	unsigned int cleaned = 0;
 	const struct ena_eth_io_tx_desc *desc;
 	const uint8_t *pushed_hdr;
 
@@ -260,6 +260,12 @@ static void test_llq_tx_push_direct(void)
 	assert(ena_ring_alloc(&adapter, 0, ENA_RING_TYPE_TX, 16, 16, &ring) ==
 	       0);
 	assert(ena_ring_create_hw(ring, 0) == 0);
+
+	/* The mock device has no LLQ BAR2 region, so create_hw falls
+	 * back to host placement. The ring must carry no push state.
+	 * [Ticket 270874160b] */
+	assert(ring->is_llq == false);
+	assert(ring->push_buf_virt == NULL);
 
 	/* Configure ring for LLQ push mode */
 	ring->is_llq = true;
@@ -291,7 +297,50 @@ static void test_llq_tx_push_direct(void)
 	pushed_hdr = bar2_memory + sizeof(*desc);
 	assert(pushed_hdr[0] == 0xAB && pushed_hdr[39] == 0xAB);
 
+	/* The push path must record the submitting core. The old code
+	 * left tx_owner_cpu unset, so reclaim staged every buffer for
+	 * ENA_CPU_ID_NONE and the ids never returned. [Ticket
+	 * 270874160b] */
+	assert(ring->tx_owner_cpu == ena_plat_cpu_id());
+	assert(ring->tx_owner_cpu != ENA_CPU_ID_NONE);
+
+	/* Submit one more packet that carries a buffer. Core 3 pushes
+	 * it, core 5 reaps the completion, so the release defers to the
+	 * owner. [Ticket f47bdd0ed1] [Ticket 270874160b] */
+	pkt.netbuf = (void *)fake_nb;
+	ena_plat_set_mock_cpu_id(3);
+	assert(ena_llq_tx_push(ring, &pkt, dummy_header, sizeof(dummy_header),
+			       &req_id) == 0);
+	assert(req_id == 1);
+	assert(ring->tx_owner_cpu == 3);
+
+	ena_plat_set_mock_cpu_id(5);
+	mock_ena_hw_emulate_tx(&hw, ring, 2);
+	cleaned = 0;
+	assert(ena_tx_poll_completions(ring, 16, &cleaned) == 2);
+	assert(cleaned == 2);
+	/* The first request has no buffer, so core 5 releases it in
+	 * place. The second defers to core 3. */
+	assert(ring->tx_foreign_count == 1);
+	assert(ring->free_req_count == 15);
+
+	ena_plat_set_mock_cpu_id(3);
+	cleaned = 1;
+	assert(ena_tx_poll_completions(ring, 16, &cleaned) == 0);
+	assert(cleaned == 0);
+	assert(ring->tx_foreign_count == 0);
+	assert(ring->free_req_count == 16);
+	ena_plat_set_mock_cpu_id(0);
+
 	assert(ena_ring_destroy_hw(ring) == 0);
+
+	/* A destroyed ring must refuse an LLQ push. Destroy clears the
+	 * push fields, so set them by hand. [Ticket 270874160b] */
+	ring->is_llq = true;
+	ring->push_buf_virt = bar2_memory;
+	assert(ena_llq_tx_push(ring, &pkt, dummy_header, sizeof(dummy_header),
+			       &req_id) == -ENODEV);
+
 	ena_ring_free(ring);
 	ena_admin_fini(&adapter);
 

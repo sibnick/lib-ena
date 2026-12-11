@@ -36,6 +36,7 @@ samples/**/benchmark_results_*.json
 samples/**/*.raw
 samples/*/repro_*
 samples/*/epoll_ab_*
+samples/*/llq_ab_*
 compile_commands.json
 samples/**/benchmark_*_*.csv
 samples/**/benchmark_*_*.json

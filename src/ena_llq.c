@@ -102,6 +102,12 @@ int ena_llq_tx_push(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 		return ret;
 	}
 
+	/* Refuse to push to a ring whose hardware was destroyed by a
+	 * reset. The recovery path re-creates the queue before transmit
+	 * may resume. [Ticket 270874160b] */
+	if (!ring->hw_valid)
+		return -ENODEV;
+
 	ena_ring_lock(ring);
 
 	if (ring->free_req_count == 0) {
@@ -192,6 +198,13 @@ int ena_llq_tx_push(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 
 	ring->tx_packets++;
 	ring->tx_bytes += pkt->len;
+
+	/* Remember the core that owns this ring. The completion path
+	 * frees the netbuf with the allocator stored in it. The push
+	 * path must record the owner too, or reclaim stages every
+	 * buffer for ENA_CPU_ID_NONE and the request ids never come
+	 * back. [Ticket f47bdd0ed1] [Ticket 270874160b] */
+	ring->tx_owner_cpu = ena_plat_cpu_id();
 
 	/* Ring MMIO doorbell */
 	ena_wmb();
