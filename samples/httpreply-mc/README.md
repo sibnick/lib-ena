@@ -100,6 +100,25 @@ Output binaries:
 kraft build --target aws-t3-x86_64
 ```
 
+### UEFI image build
+
+Nitro v4 and newer hosts (c7a, c7i, c8i) capture zero console bytes for
+the BIOS/MBR GRUB disk. The UEFI variant fixes this. Build the EFI-stub
+kernel, then let the probe or the verification script write the ESP
+disk. The unikernel carries its own EFI stub, so no GRUB sits on the
+disk. [Ticket 4c93afcdfc]
+
+```bash
+cp configs/uefi-4q.config .config
+make olddefconfig && make
+# build/httpreply-mc_qemu-x86_64 is a PE32+ EFI application.
+python3 scripts/probe_llq_support.py --uefi <kernel> <type> [...]
+```
+
+The disk builder is `create_bootable_disk_uefi` in
+`scripts/run_ec2_verification.py`. The AMI registers with
+`--boot-mode uefi`.
+
 ## 5. Deploy to Amazon EC2
 
 Deploy the unikernel to an AWS EC2 instance. This sample requires an instance type with at least two vCPUs, such as `c6i.large`.

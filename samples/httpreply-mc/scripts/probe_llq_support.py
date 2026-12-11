@@ -24,11 +24,19 @@ The AMI registers with BootMode=legacy-bios. The GRUB disk image is
 BIOS/MBR. The pin stops Nitro v4+ hosts from choosing UEFI by default
 and failing to boot the disk.
 
+With --uefi before the arguments, the script builds the UEFI disk
+instead: the EFI-stub kernel on an ESP, no GRUB, and the AMI registers
+with BootMode=uefi. That path targets the Nitro v4+ hosts (c7a, c7i,
+c8i) where the BIOS disk posts zero console bytes on every capture
+channel. [Ticket 4c93afcdfc]
+
 The script tears each probe instance down before the next type, then
 removes the AMI and snapshot.
 
-usage: probe_llq_support.py [KERNEL] TYPE [TYPE ...]
-  KERNEL defaults to build/kernel_llq_on.
+usage: probe_llq_support.py [--uefi] [KERNEL] TYPE [TYPE ...]
+  KERNEL defaults to build/kernel_llq_on. For --uefi the kernel must be
+  an EFI-stub build (configs/uefi-4q.config). build/kernel_uefi_llq_on
+  is the matching default.
   TYPE list defaults to a curated set of x86_64 types across Nitro
   generations. c6i.large is excluded: it is known to reject LLQ.
 """
@@ -47,10 +55,13 @@ from aws_env import (  # noqa: E402
     AWS_REGION,
     SUBNET_ID,
     SG_ID,
+    GATEWAY_IP,
+    NETMASK,
     TARGET_PRIVATE_IP,
 )
 from run_ec2_verification import (  # noqa: E402
     create_bootable_disk,
+    create_bootable_disk_uefi,
     upload_ebs_snapshot,
     register_ami,
 )
@@ -268,19 +279,31 @@ def probe(ami, itype):
 
 def main():
     args = sys.argv[1:]
+    uefi = False
+    if args and args[0] == "--uefi":
+        uefi = True
+        args = args[1:]
     if args and Path(args[0]).exists():
         kernel = Path(args[0]).resolve()
         types = args[1:] or DEFAULT_TYPES
     else:
-        kernel = SAMPLE_DIR / "build" / "kernel_llq_on"
+        name = "kernel_uefi_llq_on" if uefi else "kernel_llq_on"
+        kernel = SAMPLE_DIR / "build" / name
         types = args or DEFAULT_TYPES
     if not kernel.exists():
         print(f"[ERR] kernel not found: {kernel}")
         sys.exit(1)
 
-    disk = create_bootable_disk(kernel, SAMPLE_DIR)
-    snap = upload_ebs_snapshot(disk, SAMPLE_DIR)
-    ami = register_ami(snap)
+    if uefi:
+        cidr = sum(bin(int(x)).count("1") for x in NETMASK.split("."))
+        cmdline = f"unikraft netdev.ip={TARGET_PRIVATE_IP}/{cidr}:{GATEWAY_IP} --"
+        disk = create_bootable_disk_uefi(kernel, SAMPLE_DIR, cmdline)
+        snap = upload_ebs_snapshot(disk, SAMPLE_DIR)
+        ami = register_ami(snap, boot_mode="uefi")
+    else:
+        disk = create_bootable_disk(kernel, SAMPLE_DIR)
+        snap = upload_ebs_snapshot(disk, SAMPLE_DIR)
+        ami = register_ami(snap)
 
     results = {}
     try:

@@ -153,6 +153,112 @@ menuentry "Unikraft HTTP Hello World (AWS ENA)" {{
     return disk_raw
 
 
+def create_bootable_disk_uefi(kernel_efi_path, sample_dir, cmdline):
+    """Create a UEFI disk image for the EFI-stub unikernel. [Ticket 4c93afcdfc]
+
+    Parallel path to create_bootable_disk. No GRUB sits between the
+    firmware and the kernel: the unikernel carries its own EFI stub
+    (CONFIG_KVM_BOOT_PROTO_EFI_STUB) and the firmware boots it directly
+    from the ESP fallback path EFI/BOOT/BOOTX64.EFI.
+
+    The stub reads its boot arguments from EFI/BOOT/unikraft.cmdl on the
+    same ESP. It crashes when that file is absent, so this function
+    always writes it. It also crashes when the initrd or dtb names are
+    non-empty and the files are missing, so configs/uefi-4q.config sets
+    both names empty.
+
+    The disk is a GPT image with one ESP partition (type EF00). Nitro
+    hosts pick UEFI for an AMI registered with --boot-mode uefi. Build
+    kernel_efi_path with:
+
+        cp configs/uefi-4q.config .config
+        make olddefconfig && make
+
+    The output is a PE32+ EFI binary. mtools builds the FAT ESP without
+    a mount, so the build needs no root.
+    """
+    print("==================================================")
+    print("Step 1 (uefi): Creating GPT/ESP Disk Image (no GRUB)...")
+    print("==================================================")
+    build_dir = sample_dir / "build"
+    staging_dir = build_dir / "staging_uefi"
+    efi_boot_dir = staging_dir / "EFI" / "BOOT"
+    efi_boot_dir.mkdir(parents=True, exist_ok=True)
+
+    import shutil
+
+    shutil.copy(kernel_efi_path, efi_boot_dir / "BOOTX64.EFI")
+    (efi_boot_dir / "unikraft.cmdl").write_text(cmdline)
+
+    esp_img = build_dir / "esp.img"
+    if esp_img.exists():
+        esp_img.unlink()
+    with open(esp_img, "wb") as f:
+        f.write(b"\0" * 32 * 1024 * 1024)
+    # FAT16. OVMF's FAT driver rejects the FAT32 layout that mkfs.vfat
+    # makes for a 32 MiB image. The ESP spec allows FAT16 under 512 MiB.
+    run_cmd(f"mkfs.vfat -F 16 {esp_img}")
+
+    mtools_env = os.environ.copy()
+    mtools_env["MTOOLS_SKIP_CHECK"] = "1"
+
+    def mtool(args):
+        print(f"[CMD] {' '.join(args)}")
+        subprocess.run(args, check=True, capture_output=True, text=True, env=mtools_env)
+
+    mtool(["mmd", "-i", str(esp_img), "::EFI"])
+    mtool(["mmd", "-i", str(esp_img), "::EFI/BOOT"])
+    mtool(
+        [
+            "mcopy",
+            "-i",
+            str(esp_img),
+            str(efi_boot_dir / "BOOTX64.EFI"),
+            "::EFI/BOOT/BOOTX64.EFI",
+        ]
+    )
+    mtool(
+        [
+            "mcopy",
+            "-i",
+            str(esp_img),
+            str(efi_boot_dir / "unikraft.cmdl"),
+            "::EFI/BOOT/unikraft.cmdl",
+        ]
+    )
+
+    disk_raw = build_dir / "disk_uefi.raw"
+    if disk_raw.exists():
+        disk_raw.unlink()
+    with open(disk_raw, "wb") as f:
+        f.seek(64 * 1024 * 1024 - 1)
+        f.write(b"\0")
+
+    # GPT with one ESP partition from LBA 2048, 32 MiB long. The legacy
+    # BIOS bootable attribute is set for hosts that also read the PMBR.
+    run_cmd(
+        [
+            "sgdisk",
+            "--zap-all",
+            "--new=1:2048:+32M",
+            "--typecode=1:ef00",
+            "--attributes=1:set:2",
+            "--change-name=1:EFI-System",
+            str(disk_raw),
+        ]
+    )
+
+    with open(esp_img, "rb") as src, open(disk_raw, "r+b") as dst:
+        dst.seek(2048 * 512)
+        while chunk := src.read(1024 * 1024):
+            dst.write(chunk)
+
+    print(
+        f"[SUCCESS] UEFI disk image ready at {disk_raw} ({disk_raw.stat().st_size} bytes)"
+    )
+    return disk_raw
+
+
 def upload_ebs_snapshot(disk_raw, sample_dir):
     print("==================================================")
     print("Step 2: Uploading Disk to EBS Snapshot via EBS Direct API...")
@@ -269,7 +375,7 @@ def upload_ebs_snapshot(disk_raw, sample_dir):
     return snapshot_id
 
 
-def register_ami(snapshot_id):
+def register_ami(snapshot_id, boot_mode="legacy-bios"):
     print("==================================================")
     print("Step 3: Registering ENA-Enabled AMI...")
     print("==================================================")
@@ -302,11 +408,12 @@ def register_ami(snapshot_id):
             "--root-device-name",
             "/dev/sda1",
             "--ena-support",
-            # The GRUB disk is BIOS/MBR. Pin the boot mode so Nitro v4+
-            # hosts do not pick UEFI by default and fail to boot the disk.
-            # [Ticket 270874160b]
+            # Boot mode pin. The BIOS/MBR GRUB disk needs legacy-bios,
+            # so Nitro v4+ hosts do not pick UEFI by default and fail to
+            # boot it. The UEFI disk built by create_bootable_disk_uefi
+            # registers with boot_mode="uefi" instead. [Ticket 4c93afcdfc]
             "--boot-mode",
-            "legacy-bios",
+            boot_mode,
             "--block-device-mappings",
             json.dumps(block_device_mapping),
             "--region",
