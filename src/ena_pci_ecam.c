@@ -721,6 +721,25 @@ static void ena_pci_ecam_setup(void)
 		s_regions[s_nregions].start_bus = infos[i].start_bus;
 		s_regions[s_nregions].end_bus = infos[i].end_bus;
 		s_regions[s_nregions].abs_mode = 0;
+
+		/* Prove the window takes writes now, on the last
+		 * page the map covers. The read-back of a
+		 * read-only config register is the safe target:
+		 * hardware drops writes to it. A read-only page
+		 * faults here, at a point that names itself,
+		 * rather than at the first BAR write later. The
+		 * EFI stub maps the reserved window read-only, so
+		 * ena_plat_map_mmio() must raise the permission.
+		 * [Ticket e6cded59ef] */
+		{
+			uint8_t offb = infos[i].end_bus;
+
+			ena_pci_ecam_write32(
+			    (volatile void *)win, offb, 31, 7, 0x00,
+			    ena_pci_ecam_read32((volatile void *)win, offb, 31,
+						7, 0x00));
+			ena_info("ecam: region %u window rw ok", i);
+		}
 		s_nregions++;
 	}
 	if (!s_nregions) {

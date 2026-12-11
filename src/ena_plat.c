@@ -160,6 +160,25 @@ void ena_debug(const char *fmt, ...)
 #endif
 #if defined(CONFIG_LIBUKPAGING) && CONFIG_LIBUKPAGING
 #include <uk/paging.h>
+
+/* Page mapper hook that accepts every PTE the map builds, existing
+ * ones included. The PTE carries our read-write attributes and the
+ * physical address the walk resolved. [Ticket e6cded59ef] */
+static int map_mmio_apply(struct uk_pagetable *pt, __vaddr_t vaddr,
+			  __vaddr_t pt_vaddr, unsigned int level, __pte_t *pte,
+			  void *ctx)
+{
+	(void)pt;
+	(void)vaddr;
+	(void)pt_vaddr;
+	(void)level;
+	(void)pte;
+	(void)ctx;
+	return 0;
+}
+
+static const struct uk_paging_page_mapx s_map_mmio_mapx = {map_mmio_apply,
+							   NULL};
 #endif
 
 /*
@@ -198,10 +217,17 @@ void *ena_plat_map_mmio(uint64_t phys_addr, uint64_t size, const char *name)
 	struct uk_pagetable *pt = uk_paging_pt_get_active();
 	int ret;
 
-	ret = uk_paging_page_map(pt, vaddr, paddr_aligned,
-				 len >> UK_PAGING_PAGE_SHIFT,
-				 UK_PAGING_PAGE_ATTR_PROT_RW, 0);
-	if (ret && ret != -EEXIST) {
+	/* Accept PTEs the boot already put down and rewrite them with
+	 * our attributes. The EFI stub maps the reserved MMIO ranges
+	 * of the memory map before the kernel runs, so a plain map
+	 * here returns -EEXIST, keeps the boot permission - a
+	 * read-only one - and never maps the tail of the range past
+	 * a previous request. Config writes through the ECAM window
+	 * then fault. [Ticket e6cded59ef] */
+	ret = uk_paging_page_mapx(
+	    pt, vaddr, paddr_aligned, len >> UK_PAGING_PAGE_SHIFT,
+	    UK_PAGING_PAGE_ATTR_PROT_RW, 0, &s_map_mmio_mapx);
+	if (ret) {
 		ena_err("map: failed to map %s: paddr=0x%lx len=0x%lx (%d)",
 			name, (unsigned long)paddr_aligned, (unsigned long)len,
 			ret);
