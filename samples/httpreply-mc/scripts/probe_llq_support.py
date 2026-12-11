@@ -5,11 +5,27 @@ Launches the httpreply-mc target once per instance type with a kernel
 built with CONFIG_LIBENA_LLQ=y, then reads the boot console. The ENA
 driver logs one of:
 
-  ena: LLQ: max_llq_num=...    -> the device supports LLQ
-  ena: LLQ: not supported ...  -> the device does not support LLQ
+  ena: LLQ: enabled (...)        -> the device supports LLQ
+  ena: LLQ: not supported ...    -> the device does not support LLQ
 
-Only the boot console matters here. The script tears each probe
-instance down before the next type, then removes the AMI and snapshot.
+Capture paths, in order:
+
+1. get-console-output. Nitro v2/v3 post the serial buffer at boot and
+   reboot. Nitro v4+ returns zero bytes there.
+2. get-console-screenshot plus tesseract OCR. The kernel mirrors the
+   console to the VGA text buffer (CONFIG_LIBVGACONS=y), so the boot
+   log is readable as an image on hosts with no console posting.
+
+Note: ModifyInstanceAttribute has no console-output attribute in the
+EC2 API. An earlier revision of this script called one. That call
+failed and the failure was ignored. It is removed. [Ticket 270874160b]
+
+The AMI registers with BootMode=legacy-bios. The GRUB disk image is
+BIOS/MBR. The pin stops Nitro v4+ hosts from choosing UEFI by default
+and failing to boot the disk.
+
+The script tears each probe instance down before the next type, then
+removes the AMI and snapshot.
 
 usage: probe_llq_support.py [KERNEL] TYPE [TYPE ...]
   KERNEL defaults to build/kernel_llq_on.
@@ -17,9 +33,12 @@ usage: probe_llq_support.py [KERNEL] TYPE [TYPE ...]
   generations. c6i.large is excluded: it is known to reject LLQ.
 """
 
+import base64
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -113,30 +132,82 @@ def wait_state(iid, want, limit=240):
     return instance_state(iid)
 
 
-def console(iid, marker="LLQ", limit=180):
-    """Poll get-console-output until the marker appears or time runs out."""
-    start = time.time()
-    text = ""
-    while time.time() - start < limit:
-        rc, out, _ = aws(
-            [
-                "ec2",
-                "get-console-output",
-                "--instance-id",
-                iid,
-                "--latest",
-                "--query",
-                "Output",
-                "--output",
-                "text",
-            ]
+def console_once(iid):
+    """One get-console-output sample. Return the text, or '' on error."""
+    rc, out, _ = aws(
+        [
+            "ec2",
+            "get-console-output",
+            "--instance-id",
+            iid,
+            "--latest",
+            "--query",
+            "Output",
+            "--output",
+            "text",
+        ]
+    )
+    return out if rc == 0 else ""
+
+
+def screenshot_text(iid):
+    """One get-console-screenshot sample, OCR'd. Return text or ''."""
+    rc, out, _ = aws(
+        [
+            "ec2",
+            "get-console-screenshot",
+            "--instance-id",
+            iid,
+            "--query",
+            "ScreenshotData",
+            "--output",
+            "text",
+        ],
+        timeout=180,
+    )
+    if rc != 0 or not out:
+        return ""
+    png = base64.b64decode(out)
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+        f.write(png)
+        png_path = f.name
+    try:
+        p = subprocess.run(
+            ["tesseract", png_path, "-", "--psm", "6"],
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
-        if rc == 0 and out:
-            text = out
-            if marker in text:
-                return text
-        time.sleep(15)
-    return text
+        return p.stdout if p.returncode == 0 else ""
+    finally:
+        os.unlink(png_path)
+
+
+def capture(iid, marker="LLQ", limit=150):
+    """Sample both capture paths until the marker appears or time is up.
+
+    Return (text, source). source is "console", "screenshot", or "".
+    Screenshots are taken first and often: the VGA screen scrolls, so
+    the LLQ line may only be visible for a short window after boot.
+    """
+    start = time.time()
+    best_console = ""
+    best_shot = ""
+    while time.time() - start < limit:
+        shot = screenshot_text(iid)
+        if shot:
+            best_shot = shot
+            if marker in shot:
+                return shot, "screenshot"
+        con = console_once(iid)
+        if con:
+            best_console = con
+            if marker in con:
+                return con, "console"
+        time.sleep(10)
+    if best_console:
+        return best_console, "console"
+    return best_shot, "screenshot" if best_shot else ""
 
 
 def probe(ami, itype):
@@ -172,34 +243,24 @@ def probe(ami, itype):
     if wait_state(iid, "running") != "running":
         print(f"[PROBE] {itype}: never reached running")
         verdict = "launch-fail"
+        text, source = "", ""
     else:
-        # Nitro generations from c7 on buffer serial console output only
-        # after this attribute is enabled and the instance reboots.
-        # Older types capture output by default.
-        aws(
-            [
-                "ec2",
-                "modify-instance-attribute",
-                "--instance-id",
-                iid,
-                "--console-output",
-                "value=enable",
-            ]
-        )
-        time.sleep(5)
-        aws(["ec2", "reboot-instances", "--instance-ids", iid])
-        time.sleep(60)
-        text = console(iid)
+        text, source = capture(iid)
         line = next((l for l in text.splitlines() if "LLQ" in l), "")
         if "LLQ:" in line and "not supported" in line:
             verdict = "unsupported"
         elif "LLQ:" in line:
             verdict = "SUPPORTED"
-        elif "ena:" in text:
-            verdict = "no-llq-line"
+        elif text:
+            verdict = f"no-llq-line({source},{len(text)}B)"
         else:
             verdict = "no-console"
         print(f"[PROBE] {itype}: {verdict}  ({line[:120]})")
+    if text:
+        print(f"[PROBE] {itype}: capture source={source}")
+        print("---- captured text (tail 30) ----")
+        print("\n".join(text.splitlines()[-30:]))
+        print("---------------------------------")
     aws(["ec2", "terminate-instances", "--instance-ids", iid])
     wait_state(iid, "terminated")
     return verdict
