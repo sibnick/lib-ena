@@ -101,6 +101,9 @@ struct ena_adapter {
 	uint32_t device_version;      /* Device version from attributes */
 	uint32_t supported_features;  /* Feature id bitmap from device */
 	uint32_t attr_caps;	      /* Capability bitmap from attributes */
+	uint32_t offload_tx_caps;     /* TX offload bits from device
+				       * (ena_admin_feature_offload_desc.tx).
+				       * Zero until read. [Ticket b18e3ff663] */
 	uint32_t phys_addr_width;     /* Physical address width in bits */
 	uint32_t virt_addr_width;     /* Virtual address width in bits */
 	uint32_t max_header_size;     /* Maximum TX header size */

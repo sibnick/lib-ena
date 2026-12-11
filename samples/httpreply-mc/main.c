@@ -756,6 +756,19 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 	}
 
 	if (!pending[core]) {
+#if CONFIG_APPHTTPREPLYMC_TSO_PROBE_SELF
+		/* Hairpin mode: send to the instance own IP. The fabric
+		 * loops the frames back, so a capture on any peer shows
+		 * exactly what the device put on the wire. No ARP is
+		 * needed: the destination MAC is the NIC own MAC.
+		 * [Ticket b18e3ff663] */
+		dst[core] = *netif_ip4_addr(netif_default);
+		printf("httpreply-mc: tso-probe c%u: self hairpin target,"
+		       " %d frames, %u B\n",
+		       core, CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES,
+		       (unsigned int)MC_TSO_FRAME);
+		pending[core] = true;
+#else
 		if (ip4addr_aton(CONFIG_APPHTTPREPLYMC_TSO_PROBE_TARGET_IP,
 				 &dst[core]) == 0) {
 			printf("httpreply-mc: tso-probe c%u: bad target ip"
@@ -770,6 +783,7 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 		       core, CONFIG_APPHTTPREPLYMC_TSO_PROBE_TARGET_IP,
 		       CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES,
 		       (unsigned int)MC_TSO_FRAME);
+#endif
 	}
 	/* Budget the tick before the lookup. A tick that waits for ARP
 	 * consumes its interval, so the loop cannot spam ARP. */
@@ -787,6 +801,18 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 	}
 
 	cs = lwip_get_core_state();
+#if CONFIG_APPHTTPREPLYMC_TSO_PROBE_SELF
+	{
+		/* Hairpin mode: destination MAC is the NIC own MAC. */
+		static struct eth_addr self_mac;
+		const struct uk_hwaddr *own = uk_netdev_hwaddr_get(dev);
+
+		if (own) {
+			memcpy(self_mac.addr, own->addr_bytes, 6);
+			mac = &self_mac;
+		}
+	}
+#else
 	for (i = 0; i < ARP_TABLE_SIZE; i++) {
 		struct etharp_entry *e = &cs->arp_table[i];
 
@@ -796,6 +822,7 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 			break;
 		}
 	}
+#endif
 	if (!mac) {
 		err_t ae = etharp_request(netif_default, &dst[core]);
 

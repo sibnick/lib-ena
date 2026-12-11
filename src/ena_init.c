@@ -163,6 +163,41 @@ int ena_init_get_queue_limits(struct ena_adapter *adapter)
 	return 0;
 }
 
+/* Read the stateless offload descriptor. Its tx word lists what the
+ * device offloads: bit 0 L3 IPv4 checksum, bits 1-4 L4 checksum, bit 5
+ * TSO IPv4. The driver never checked bit 5 before. [Ticket b18e3ff663] */
+int ena_init_get_offload_caps(struct ena_adapter *adapter)
+{
+	struct ena_admin_get_feat_inline req;
+	const struct ena_admin_feature_offload_desc *off;
+	uint32_t resp[14];
+	int ret;
+
+	if (!adapter)
+		return -EINVAL;
+
+	memset(&req, 0, sizeof(req));
+	req.feat_common.flags = ENA_ADMIN_FEAT_SELECT_CURRENT;
+	req.feat_common.feature_id = ENA_ADMIN_STATELESS_OFFLOAD_CONFIG;
+
+	ret = ena_init_exec(adapter, ENA_ADMIN_GET_FEATURE, &req, sizeof(req),
+			    resp, sizeof(resp));
+	if (ret)
+		return ret;
+
+	off = (const struct ena_admin_feature_offload_desc *)resp;
+	adapter->offload_tx_caps = ena_le32_to_cpu(off->tx);
+
+	ena_info("offload: tx_caps=0x%08x tso_ipv4=%u l3_csum_ipv4=%u "
+		 "l4_ipv4_csum_part=%u l4_ipv4_csum_full=%u",
+		 adapter->offload_tx_caps, (adapter->offload_tx_caps >> 5) & 1u,
+		 adapter->offload_tx_caps & 1u,
+		 (adapter->offload_tx_caps >> 1) & 1u,
+		 (adapter->offload_tx_caps >> 2) & 1u);
+
+	return 0;
+}
+
 int ena_init_set_host_info(struct ena_adapter *adapter)
 {
 	struct ena_admin_set_feat_host_inline req;
@@ -449,6 +484,10 @@ int ena_init_run(struct ena_adapter *adapter, uint32_t mtu)
 	ret = ena_init_get_queue_limits(adapter);
 	if (ret)
 		return ret;
+
+	/* Best-effort: record the device TX offload capability word.
+	 * [Ticket b18e3ff663] */
+	ena_init_get_offload_caps(adapter);
 
 	ret = ena_init_set_host_info(adapter);
 	if (ret)

@@ -48,7 +48,16 @@ The console shows 24 frames sent from queue 0. The capture again held
 zero 1354 B segments. FAIL. Run 2 adds device-side counter sampling
 (GET_STATS tx_pkts and tx_drops) at the baseline, each progress line,
 and after the last frame. The deltas show what the device put on the
-wire: 24 whole frames, 72 cut segments, or nothing.
+wire: 24 whole frames, 72 cut segments, or nothing. Run 2 result: the
+device counted one tx_pkt per GSO frame, tx_drops stayed zero, and the
+capture again held zero segments. The device accepts each meta+data
+pair and emits ONE packet per pair: it does not segment. Run 3 uses
+configs/tso-probe-self-q0.config. The kernel now reads the stateless
+offload descriptor at init and prints tx_caps, so the console shows
+whether the device advertises tso_ipv4 at all. The same build sends
+the burst to the instance own IP (hairpin), so the client capture also
+sees the frames the fabric loops back, whether or not the device cuts
+them.
 """
 
 import json
