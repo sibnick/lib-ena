@@ -2070,6 +2070,23 @@ int main(int argc, char **argv)
 	(void)argc;
 	(void)argv;
 
+#if defined(CONFIG_APPHTTPREPLYMC_PROBE_HALT) &&                               \
+    CONFIG_APPHTTPREPLYMC_PROBE_HALT
+	/*
+	 * DIAGNOSTIC [Ticket da09e89ac1]: stop here. The ENA driver
+	 * already printed its probe-time lines, including the LLQ
+	 * verdict marker, during bus probe. Starting the server here
+	 * would flood the small host console ring and push that line
+	 * out of the tail before get-console-output polls it. Park
+	 * with no further output. Never build a measured run with
+	 * this option on.
+	 */
+	printf("httpreply-mc: [DIAGNOSTIC] probe halt, no further output\n");
+	for (;;)
+		uk_lcpu_halt();
+	return 0;
+#endif
+
 #if CONFIG_APPHTTPREPLYMC_NETLOG
 	mc_netlog_init();
 #endif
