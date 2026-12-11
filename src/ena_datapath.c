@@ -647,6 +647,17 @@ int ena_ring_create_hw(struct ena_ring *ring, uint32_t msix_vector)
 			 "depth=%u entry=%u",
 			 ring->qid, ring->sq_idx, llq_descs_off, ring->sq_depth,
 			 (unsigned int)entry_size);
+	} else if (ring->ring_type == ENA_RING_TYPE_TX) {
+		/* A recovery pass can re-create a former LLQ ring with
+		 * host placement. Clear the push state left by the
+		 * earlier run, so transmit cannot use a stale BAR2
+		 * address. [Ticket 270874160b] */
+		ring->is_llq = false;
+		ring->push_buf_virt = NULL;
+		ring->push_buf_phys = 0;
+		ring->push_buf_size = 0;
+		ring->llq_entry_size = 0;
+		ring->llq_header_len = 0;
 	}
 
 	ring->hw_valid = true;

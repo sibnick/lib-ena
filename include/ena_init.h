@@ -233,6 +233,18 @@ int ena_init_get_mac_addr(struct ena_adapter *adapter, uint8_t mac[6]);
 int ena_init_config_aenq(struct ena_adapter *adapter);
 
 /**
+ * Negotiate the LLQ feature and enable the BAR2 push path.
+ *
+ * Runs GET_FEATURE and SET_FEATURE for the LLQ feature. A device
+ * without BAR2, a rejected feature, or a CONFIG_LIBENA_LLQ switch that
+ * is off leaves the standard host-memory SQ path in place.
+ *
+ * @param adapter Pointer to the master ENA adapter structure.
+ * @return 0 always (best-effort), or a negative errno on bad arguments.
+ */
+int ena_init_config_llq(struct ena_adapter *adapter);
+
+/**
  * Run full Phase 3 initialization sequence and negotiate device settings.
  *
  * @param adapter Pointer to the master ENA adapter structure.

@@ -147,10 +147,42 @@ int ena_adapter_recover_io_rings(struct ena_adapter *adapter)
 	uint16_t q;
 	uint16_t tx_created = 0;
 	uint16_t rx_created = 0;
+	bool needs_recreate = false;
 	int ret = 0;
 
 	if (!adapter)
 		return -EINVAL;
+
+	/* A reset clears the LLQ feature setting in the device. When a
+	 * ring needs re-creation, re-negotiate LLQ first, so a TX ring
+	 * that used the BAR2 push path gets an LLQ queue again.
+	 * [Ticket 270874160b] */
+	for (q = 0; q < adapter->num_tx_rings; q++) {
+		struct ena_ring *ring =
+		    (adapter->tx_rings) ? adapter->tx_rings[q] : NULL;
+
+		if (ring && !ring->hw_valid) {
+			needs_recreate = true;
+			break;
+		}
+	}
+	if (!needs_recreate) {
+		for (q = 0; q < adapter->num_rx_rings; q++) {
+			struct ena_ring *ring =
+			    (adapter->rx_rings) ? adapter->rx_rings[q] : NULL;
+
+			if (ring && !ring->hw_valid) {
+				needs_recreate = true;
+				break;
+			}
+		}
+	}
+	if (needs_recreate) {
+		int lr = ena_init_config_llq(adapter);
+
+		if (lr != 0)
+			ena_warn("recover: LLQ re-negotiation failed (%d)", lr);
+	}
 
 	for (q = 0; q < adapter->num_tx_rings; q++) {
 		struct ena_ring *ring;

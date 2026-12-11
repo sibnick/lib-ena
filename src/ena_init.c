@@ -277,16 +277,35 @@ int ena_llq_select_params(const struct ena_admin_feature_llq_desc *desc,
 	return 0;
 }
 
+/* Negotiate the LLQ feature and enable the BAR2 push path. The defects
+ * behind the old disable (ticket 1152cbcaca) are fixed: the doorbell
+ * write barrier (2539686a53), the WC-safe MMIO copy (55acc7e877), the
+ * push buffer bounds check (bc517f28bd), and the BAR2 mapping (
+ * 58f308f6e7, 02516d00bf). The CONFIG_LIBENA_LLQ switch keeps the
+ * standard host-memory SQ path reachable. [Ticket 270874160b] */
 int ena_init_config_llq(struct ena_adapter *adapter)
 {
 	struct ena_admin_get_feat_inline get_req;
+	struct {
+		struct ena_admin_ctrl_buff_info control_buffer;
+		struct ena_admin_get_set_feature_common_desc feat_common;
+		struct ena_admin_feature_llq_desc llq;
+	} set_req;
 	struct ena_admin_feature_llq_desc llq;
+	uint16_t entry_size = 0;
+	uint16_t header_len = 0;
 	int ret;
 
 	if (!adapter)
 		return -EINVAL;
 
 	memset(&adapter->llq_info, 0, sizeof(adapter->llq_info));
+
+#if defined(__Unikraft__) && !defined(CONFIG_LIBENA_LLQ)
+	/* The Kconfig switch is off. Stay on the standard host-memory
+	 * SQ path. [Ticket 270874160b] */
+	return 0;
+#endif
 
 	/* LLQ push mode needs the BAR2 MMIO region. Devices without BAR2
 	 * stay in standard host-memory mode. */
@@ -304,19 +323,6 @@ int ena_init_config_llq(struct ena_adapter *adapter)
 		return 0;
 	}
 
-	/*
-	 * [Ticket 1152cbcaca] The LLQ push path loses TX after idle on
-	 * EC2 hosts. Keep the standard host-memory SQ path.
-	 */
-	ena_info("LLQ: disabled (post-idle TX loss), using standard SQ path");
-	return 0;
-
-#if 0
-	/* The early return above makes this block dead. Keep it for the
-	 * day LLQ is safe again. [Ticket 1152cbcaca] */
-	uint16_t entry_size = 0;
-	uint16_t header_len = 0;
-
 	ena_info("LLQ: max_llq_num=%u max_llq_depth=%u header_loc=0x%x "
 		 "entry_size=0x%x",
 		 llq.max_llq_num, llq.max_llq_depth,
@@ -332,12 +338,6 @@ int ena_init_config_llq(struct ena_adapter *adapter)
 			 ret);
 		return 0;
 	}
-
-	struct {
-		struct ena_admin_ctrl_buff_info control_buffer;
-		struct ena_admin_get_set_feature_common_desc feat_common;
-		struct ena_admin_feature_llq_desc llq;
-	} set_req;
 
 	memset(&set_req, 0, sizeof(set_req));
 	set_req.feat_common.flags = ENA_ADMIN_FEAT_SELECT_CURRENT;
@@ -371,7 +371,6 @@ int ena_init_config_llq(struct ena_adapter *adapter)
 	ena_info("LLQ: enabled (entry_size=%u header_len=%u)", entry_size,
 		 header_len);
 	return 0;
-#endif
 }
 
 int ena_init_config_aenq(struct ena_adapter *adapter)

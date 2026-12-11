@@ -12,10 +12,16 @@ menuconfig LIBENA
 if LIBENA
 config LIBENA_LLQ
 	bool "Enable Low Latency Queue (LLQ) push mode"
-	default y
+	default n
 	help
 	  Enables direct MMIO push of TX descriptors and packet headers
-	  on supported AWS EC2 instance types.
+	  on supported AWS EC2 instance types. When off, all transmit
+	  uses the standard host-memory SQ path.
+
+	  Off by default. No ENA device on the probed EC2 fleet accepted
+	  LLQ negotiation, so the push path has never run on hardware.
+	  Turn this on only after a device reports "LLQ: enabled" on the
+	  console. [Ticket 270874160b]
 
 config LIBENA_MAX_QUEUES
 	int "Maximum IO Queues per Device"
