@@ -363,12 +363,21 @@ static void ena_netdev_classify_tx_pkt(const struct uk_netbuf *pkt,
 				tx_pkt->l3_hdr_len = (uint8_t)ihl;
 				tx_pkt->l4_hdr_len_words =
 				    (uint8_t)(l4_len / 4u);
-				/* Like the upstream driver: pair the
-				 * partial sum with the complete flag,
-				 * so the device finishes one checksum
-				 * per segment. [Ticket ac1f94c400] */
-				if (pkt->flags & UK_NETBUF_F_PARTIAL_CSUM)
-					tx_pkt->l4_csum_partial = true;
+				/* Match upstream ena_tx_csum on TSO
+				 * frames: turn the L3 and L4 checksum
+				 * engines on and keep l4_csum_partial
+				 * clear. The device rebuilds one L4
+				 * pseudo-header per segment from the
+				 * metadata descriptor. Partial mode
+				 * makes the device seed the checksum
+				 * from the L4 field, and the spec
+				 * reserves it for IPv6 routing
+				 * headers. With it set, the fabric
+				 * dropped every cut segment. [Ticket
+				 * b18e3ff663] */
+				tx_pkt->l3_csum_en = true;
+				tx_pkt->l4_csum_en = true;
+				tx_pkt->l4_csum_partial = false;
 			}
 		}
 	}

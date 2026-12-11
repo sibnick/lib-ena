@@ -519,7 +519,11 @@ static void test_tx_submit_tso_meta_desc(void)
 	assert(desc[1].len_ctrl & ENA_ETH_IO_TX_DESC_COMP_REQ_MASK);
 	assert((desc[1].len_ctrl & ENA_ETH_IO_TX_DESC_LENGTH_MASK) == 2950);
 	assert(desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_TSO_EN_MASK);
-	assert(desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_L4_CSUM_PARTIAL_MASK);
+	/* The submit path never pairs TSO_EN with l4_csum_partial,
+	 * even when the caller asks for it. The device rebuilds one L4
+	 * pseudo-header per segment, so the partial seed breaks every
+	 * cut segment. [Ticket b18e3ff663] */
+	assert(!(desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_L4_CSUM_PARTIAL_MASK));
 	assert(((desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_REQ_ID_LO_MASK) >>
 		ENA_ETH_IO_TX_DESC_REQ_ID_LO_SHIFT) == 0);
 	assert(((desc[1].buff_addr_hi_hdr_sz &
