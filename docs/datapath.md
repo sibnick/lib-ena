@@ -68,10 +68,16 @@ The driver currently implements single-descriptor transmit and receive processin
 
 ### 5.2 Technical Implications
 - **Jumbo Frames**: TX sends jumbo frames from one contiguous buffer of at least 9000 bytes. RX cannot receive them. Each RX descriptor holds one 2048-byte buffer (`ENA_RX_BUF_SIZE`). A completion longer than 2048 bytes is dropped, and the ring keeps working.
-- **TCP Segmentation Offload (TSO)**: TSO is not active without multi-descriptor chain assembly.
+- **TCP Segmentation Offload (TSO)**: TSO works for single-buffer GSO
+  frames. The TX path submits a 16-byte metadata descriptor with MSS and
+  header offsets before the data descriptor. [Ticket ac1f94c400] Chained
+  GSO frames are rejected because each packet maps to one descriptor.
 - **Buffer Allocation**: RX replenishment allocates single contiguous `uk_netbuf` instances of `ENA_RX_BUF_SIZE` (2048 bytes).
 
 ### 5.3 Roadmap for Scatter-Gather Support
 1. **Multi-Descriptor Submission**: Update `ena_tx_submit` to break multi-fragment `uk_netbuf` chains across consecutive SQ descriptors with `FIRST` and `LAST` flags.
 2. **Scatter RX Reassembly**: Track chained RX completions across descriptors before dispatching full packets to Unikraft netdev callbacks.
-3. **TSO Integration**: Implement large packet header segmentation and metadata population in ENA TX descriptors.
+3. **TSO Integration**: Done for single-buffer frames. The TX path
+   populates the ENA TX metadata descriptor with MSS and header offsets.
+   [Ticket ac1f94c400] Extending it to multi-fragment GSO chains needs
+   item 1.

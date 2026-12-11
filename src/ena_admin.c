@@ -39,6 +39,7 @@ static void ena_ring_reset_sw_state(struct ena_ring *ring)
 	ring->cq_head = 0;
 	ring->sq_phase = 1;
 	ring->cq_phase = 1;
+	ring->sq_descs_inflight = 0;
 	ring->sq_idx = 0;
 	ring->cq_idx = 0;
 	ring->sq_db = NULL;

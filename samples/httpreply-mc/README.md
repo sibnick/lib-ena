@@ -68,6 +68,7 @@ graph TD
 | `scripts/deploy_aws.py` | Deploys image to AWS EBS and launches EC2 instance |
 | `scripts/run_ec2_benchmark.py` | Automated multi-concurrency benchmark runner |
 | `scripts/run_ec2_verification.py` | Full EC2 benchmark with console capture. Add `--smoke` for a bring-up check with no `wrk` sweep |
+| `scripts/run_tso_ec2_probe.py` | EC2 validation for the TX metadata descriptor. Deploys a `TSO_PROBE` build, captures the probe segments on a client, verifies the per-segment checksums, and tears everything down [Ticket ac1f94c400] |
 | `benchmark_results.csv` | Measured benchmark metrics in CSV format |
 | `benchmark_results.json` | Measured benchmark metrics in JSON format |
 
@@ -366,6 +367,30 @@ Key Kconfig options used in `defconfig`:
 | `CONFIG_LIBENA_VERBOSE_STATS` | `n` | Prints periodic datapath counters to console |
 | `CONFIG_APPHTTPREPLYMC_CONSOLE_STATS` | `n` | Diagnostic only. Prints a per-core heartbeat and stall dumps every 2 s from the worker loop. Keep it off for measurement: the polled serial console output cost about 2x throughput at c=256 on c6i.xlarge [Ticket 8ea3578639] |
 | `CONFIG_APPHTTPREPLYMC_NETLOG` | `n` | Diagnostic only. Copies every console log byte into a ring and serves it on `/netlog`. Keep it off for measurement, with `CONSOLE_STATS` [Ticket 8ea3578639] |
+| `CONFIG_APPHTTPREPLYMC_TSO_PROBE` | `n` | Diagnostic only. Each core that served a request sends GSO TCPv4 probe frames through the ENA TX path, so an EC2 run can validate the TX metadata descriptor. Keep it off for measurement [Ticket ac1f94c400] |
+
+### TSO Probe EC2 Validation
+
+Validate the TX metadata descriptor on real hardware:
+
+1. Enable the probe in `.config` and build:
+   ```bash
+   printf 'CONFIG_APPHTTPREPLYMC_TSO_PROBE=y\n' \
+     'CONFIG_APPHTTPREPLYMC_TSO_PROBE_TARGET_IP="<client-ip>"\n' \
+     'CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES=24\n' >> .config
+   make olddefconfig && make
+   ```
+2. Run the validation script. It deploys the kernel, gates the probe
+   with one HTTP request, captures the segments with `tcpdump` on the
+   client, checks the per-segment checksums, and tears down every
+   resource:
+   ```bash
+   cd scripts
+   TARGET_PRIVATE_IP=172.31.16.155 python3 run_tso_ec2_probe.py
+   ```
+The capture client always sits on `172.31.16.162`, the default probe
+target IP. Move the target off shared addresses when another run holds
+them. [Ticket ac1f94c400]
 
 ## 9. Design Decisions
 

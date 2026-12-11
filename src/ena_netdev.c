@@ -341,8 +341,37 @@ static void ena_netdev_classify_tx_pkt(const struct uk_netbuf *pkt,
 		    tx_pkt->l4_proto == ENA_ETH_IO_L4_PROTO_UDP)
 			tx_pkt->l4_csum_en = true;
 	}
-	if (pkt->flags & UK_NETBUF_F_GSO_TCPV4)
-		tx_pkt->tso_en = true;
+	/* GSO TCPv4: carry MSS and header geometry to the metadata
+	 * descriptor. Parse the headers the stack built. Reject a
+	 * malformed buffer instead of sending a broken TSO transaction:
+	 * without tso_en the caller drops the frame. [Ticket ac1f94c400] */
+	if ((pkt->flags & UK_NETBUF_F_GSO_TCPV4) &&
+	    tx_pkt->l3_proto == ENA_ETH_IO_L3_PROTO_IPV4 &&
+	    tx_pkt->l4_proto == ENA_ETH_IO_L4_PROTO_TCP && pkt->gso_size != 0 &&
+	    pkt->gso_size <= 0x3FFFu) {
+		size_t ihl = (size_t)(data[l3_off] & 0x0Fu) * 4u;
+		size_t l4_off = l3_off + ihl;
+
+		if (ihl >= 20u && l4_off + 20u <= pkt->len) {
+			size_t l4_len = (size_t)(data[l4_off + 12] >> 4) * 4u;
+
+			if (l4_len >= 20u && l4_off + l4_len <= pkt->len) {
+				tx_pkt->tso_en = true;
+				tx_pkt->mss = pkt->gso_size;
+				tx_pkt->header_len = pkt->header_len;
+				tx_pkt->l3_hdr_off = (uint8_t)l3_off;
+				tx_pkt->l3_hdr_len = (uint8_t)ihl;
+				tx_pkt->l4_hdr_len_words =
+				    (uint8_t)(l4_len / 4u);
+				/* Like the upstream driver: pair the
+				 * partial sum with the complete flag,
+				 * so the device finishes one checksum
+				 * per segment. [Ticket ac1f94c400] */
+				if (pkt->flags & UK_NETBUF_F_PARTIAL_CSUM)
+					tx_pkt->l4_csum_partial = true;
+			}
+		}
+	}
 }
 
 /* Free RX queue bounce buffer and tracking metadata */
@@ -496,6 +525,12 @@ static int ena_netdev_tx_xmit_one(struct ena_ring *ring,
 				  const void *hdr_data, uint16_t *out_req_id)
 {
 	if (ring->is_llq) {
+		/* The LLQ push path sends no TSO metadata descriptor.
+		 * A TSO frame on an LLQ ring must not reach the device.
+		 * [Ticket ac1f94c400] */
+		if (tx_pkt->tso_en)
+			return -EOPNOTSUPP;
+
 		uint32_t max_hdr =
 		    ring->llq_header_len ? ring->llq_header_len : 96;
 		uint16_t hdr_len =
@@ -644,11 +679,12 @@ static void ena_netdev_info_get(struct uk_netdev *dev,
 	info->nb_encap_rx = 0;
 	info->ioalign = ENA_NETDEV_IOALIGN;
 	info->in_queue_pairs = 1;
-	/* The TX path sets TSO_EN on a data descriptor. It never sends
-	 * the metadata descriptor that carries MSS and header length, so
-	 * the device drops a TSO frame. Do not advertise TSO4 until that
-	 * submission path exists. [Ticket 9efe01ed5f] */
-	info->features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO;
+	/* TSO4 works: with tso_en set, ena_tx_submit writes the 16-byte
+	 * metadata descriptor carrying MSS and header offsets before the
+	 * data descriptor, so the device segments the frame.
+	 * [Ticket ac1f94c400] */
+	info->features =
+	    UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO | UK_NETDEV_F_TSO4;
 }
 
 static int ena_netdev_rxq_info_get(struct uk_netdev *dev,
@@ -1185,6 +1221,16 @@ int ena_netdev_tx_one(struct uk_netdev *dev __attribute__((unused)),
 		return -EINVAL;
 
 	ring = queue->ring;
+
+	/* TX submits one buffer. Reject a chained GSO frame before it
+	 * takes a bounce slot: the stack waits for the device to
+	 * segment the whole frame, and the TX path sends only the head
+	 * buffer. [Ticket ac1f94c400] */
+	if ((pkt->flags & UK_NETBUF_F_GSO_TCPV4) && pkt->next) {
+		ring->tx_dropped++;
+		return -EINVAL;
+	}
+
 	/* Reap completions. Each completion reclaims its own bounce slot
 	 * through ring->tx_complete_cb, so no map scan runs here.
 	 * [Ticket 292e049bf4] */
@@ -1244,12 +1290,21 @@ int ena_netdev_tx_one(struct uk_netdev *dev __attribute__((unused)),
 	tx_pkt.phys_addr = phys;
 	ena_netdev_classify_tx_pkt(pkt, &tx_pkt);
 
-	ret = ena_netdev_tx_xmit_one(
-	    ring, &tx_pkt,
-	    used_bounce ? (const void *)((uint8_t *)queue->bounce_buf +
+	if ((pkt->flags & UK_NETBUF_F_GSO_TCPV4) && !tx_pkt.tso_en) {
+		/* The classifier could not describe this GSO frame.
+		 * Sending it plain would put one oversized frame on the
+		 * wire. Drop it through the error path below.
+		 * [Ticket ac1f94c400] */
+		ret = -EINVAL;
+	} else {
+		ret = ena_netdev_tx_xmit_one(
+		    ring, &tx_pkt,
+		    used_bounce
+			? (const void *)((uint8_t *)queue->bounce_buf +
 					 ((size_t)slot * ENA_TX_BOUNCE_SIZE))
 			: (const void *)pkt->data,
-	    &req_id);
+		    &req_id);
+	}
 	if (ret == 0) {
 		if (used_bounce) {
 			queue->bounce_map[req_id] = (int16_t)slot;
@@ -1356,9 +1411,11 @@ static int ena_netdev_info_get(struct uk_netdev *dev,
 	info->min_mtu = ENA_MIN_MTU_LEN;
 	info->mtu = dev->adapter->mtu;
 	memcpy(info->hwaddr, dev->adapter->mac_addr, UK_NETDEV_MAC_ADDR_LEN);
-	/* No TSO4: the TX path sends no metadata descriptor with MSS and
-	 * header length. [Ticket 9efe01ed5f] */
-	info->features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO;
+	/* TSO4: ena_tx_submit writes the metadata descriptor with MSS
+	 * and header offsets before each TSO data descriptor.
+	 * [Ticket ac1f94c400] */
+	info->features =
+	    UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO | UK_NETDEV_F_TSO4;
 
 	return 0;
 }
@@ -1837,6 +1894,13 @@ static int ena_netdev_txq_xmit(struct uk_netdev *dev, uint16_t queue_id,
 
 	uint16_t slot = 0;
 
+	if ((pkt->flags & UK_NETBUF_F_GSO_TCPV4) && pkt->next) {
+		/* TX submits one buffer. A chained GSO frame must not
+		 * take a bounce slot. [Ticket ac1f94c400] */
+		ring->tx_dropped++;
+		return -EINVAL;
+	}
+
 	/* Poll completions to free up space. Each completion reclaims its
 	 * own bounce slot through ring->tx_complete_cb, so no map scan runs
 	 * here. [Ticket 292e049bf4] */
@@ -1890,12 +1954,20 @@ static int ena_netdev_txq_xmit(struct uk_netdev *dev, uint16_t queue_id,
 	tx_pkt.len = (uint32_t)pkt->len;
 	ena_netdev_classify_tx_pkt(pkt, &tx_pkt);
 
-	ret = ena_netdev_tx_xmit_one(
-	    ring, &tx_pkt,
-	    used_bounce ? (const void *)((uint8_t *)txq->bounce_buf +
+	if ((pkt->flags & UK_NETBUF_F_GSO_TCPV4) && !tx_pkt.tso_en) {
+		/* The classifier could not describe this GSO frame.
+		 * Drop it through the error path below.
+		 * [Ticket ac1f94c400] */
+		ret = -EINVAL;
+	} else {
+		ret = ena_netdev_tx_xmit_one(
+		    ring, &tx_pkt,
+		    used_bounce
+			? (const void *)((uint8_t *)txq->bounce_buf +
 					 ((size_t)slot * ENA_TX_BOUNCE_SIZE))
 			: (const void *)pkt->data,
-	    &req_id);
+		    &req_id);
+	}
 	if (ret == 0) {
 		if (used_bounce) {
 			txq->bounce_map[req_id] = (int16_t)slot;

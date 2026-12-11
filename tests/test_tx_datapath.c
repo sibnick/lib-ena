@@ -439,6 +439,234 @@ static void test_tx_completion_cross_cpu_guard(void)
 	printf("[PASS] test_tx_completion_cross_cpu_guard passed\n");
 }
 
+/* TSO submit: the metadata descriptor precedes the data descriptor,
+ * carries MSS and header geometry, and the data descriptor
+ * carries TSO_EN without the FIRST bit. [Ticket ac1f94c400] */
+static void test_tx_submit_tso_meta_desc(void)
+{
+	printf("[TEST] Running test_tx_submit_tso_meta_desc...\n");
+
+	struct mock_ena_hw hw;
+	struct ena_adapter adapter;
+	struct ena_ring *ring = NULL;
+	struct ena_tx_pkt pkt;
+	const struct ena_eth_io_tx_meta_desc *meta;
+	const struct ena_eth_io_tx_desc *desc;
+	uint16_t req_id;
+	unsigned int cleaned = 0;
+	uint32_t meta_mss;
+
+	assert(setup_adapter(&hw, &adapter) == 0);
+	assert(ena_ring_alloc(&adapter, 0, ENA_RING_TYPE_TX, 16, 16, &ring) ==
+	       0);
+	assert(ena_ring_create_hw(ring, 0) == 0);
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.phys_addr = 0x0000000180002000ULL;
+	pkt.len = 2950;
+	pkt.l3_proto = ENA_ETH_IO_L3_PROTO_IPV4;
+	pkt.l4_proto = ENA_ETH_IO_L4_PROTO_TCP;
+	pkt.l4_csum_en = true;
+	pkt.l4_csum_partial = true;
+	pkt.tso_en = true;
+	pkt.mss = 1448;
+	pkt.header_len = 54;
+	pkt.l3_hdr_off = 14;
+	pkt.l3_hdr_len = 20;
+	pkt.l4_hdr_len_words = 5;
+
+	assert(ena_tx_submit(ring, &pkt, &req_id) == 0);
+	assert(req_id == 0);
+	assert(ring->sq_tail == 2);
+	assert(ring->sq_descs_inflight == 2);
+	assert(ring->buffers.tx_bufs[0].num_descs == 2);
+	assert(ena_tx_free_space(ring) == 15);
+
+	meta = (const struct ena_eth_io_tx_meta_desc *)ring->sq_virt;
+	desc = (const struct ena_eth_io_tx_desc *)ring->sq_virt;
+
+	/* Word 0: markers, phase, first-of-transaction, MSS high bits */
+	assert(meta[0].len_ctrl & ENA_ETH_IO_TX_META_DESC_META_DESC_MASK);
+	assert(meta[0].len_ctrl & ENA_ETH_IO_TX_META_DESC_EXT_VALID_MASK);
+	assert(meta[0].len_ctrl & ENA_ETH_IO_TX_META_DESC_ETH_META_TYPE_MASK);
+	assert(meta[0].len_ctrl & ENA_ETH_IO_TX_META_DESC_META_STORE_MASK);
+	assert(meta[0].len_ctrl & ENA_ETH_IO_TX_META_DESC_FIRST_MASK);
+	assert(meta[0].len_ctrl & ENA_ETH_IO_TX_META_DESC_PHASE_MASK);
+
+	/* Full 14-bit MSS = word 2 low bits + word 0 high bits */
+	meta_mss =
+	    (uint32_t)(((meta[0].word2 & ENA_ETH_IO_TX_META_DESC_MSS_LO_MASK) >>
+			ENA_ETH_IO_TX_META_DESC_MSS_LO_SHIFT) |
+		       (((meta[0].len_ctrl &
+			  ENA_ETH_IO_TX_META_DESC_MSS_HI_MASK) >>
+			 ENA_ETH_IO_TX_META_DESC_MSS_HI_SHIFT)
+			<< 10));
+	assert(meta_mss == 1448);
+
+	/* Word 2: header geometry */
+	assert((meta[0].word2 & ENA_ETH_IO_TX_META_DESC_L3_HDR_LEN_MASK) == 20);
+	assert(((meta[0].word2 & ENA_ETH_IO_TX_META_DESC_L3_HDR_OFF_MASK) >>
+		ENA_ETH_IO_TX_META_DESC_L3_HDR_OFF_SHIFT) == 14);
+	assert(((meta[0].word2 &
+		 ENA_ETH_IO_TX_META_DESC_L4_HDR_LEN_IN_WORDS_MASK) >>
+		ENA_ETH_IO_TX_META_DESC_L4_HDR_LEN_IN_WORDS_SHIFT) == 5);
+
+	/* Data descriptor: TSO_EN set, no FIRST (meta is first), LAST
+	 * and completion request kept, length, and header length in
+	 * word 3. The request ID rides on the data descriptor. */
+	assert(!(desc[1].len_ctrl & ENA_ETH_IO_TX_DESC_FIRST_MASK));
+	assert(desc[1].len_ctrl & ENA_ETH_IO_TX_DESC_LAST_MASK);
+	assert(desc[1].len_ctrl & ENA_ETH_IO_TX_DESC_COMP_REQ_MASK);
+	assert((desc[1].len_ctrl & ENA_ETH_IO_TX_DESC_LENGTH_MASK) == 2950);
+	assert(desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_TSO_EN_MASK);
+	assert(desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_L4_CSUM_PARTIAL_MASK);
+	assert(((desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_REQ_ID_LO_MASK) >>
+		ENA_ETH_IO_TX_DESC_REQ_ID_LO_SHIFT) == 0);
+	assert(((desc[1].buff_addr_hi_hdr_sz &
+		 ENA_ETH_IO_TX_DESC_HEADER_LENGTH_MASK) >>
+		ENA_ETH_IO_TX_DESC_HEADER_LENGTH_SHIFT) == 54);
+	assert((desc[1].buff_addr_hi_hdr_sz &
+		ENA_ETH_IO_TX_DESC_ADDR_HI_MASK) == 1U);
+	assert(desc[1].buff_addr_lo == 0x80002000U);
+
+	/* One completion frees the request and both SQ slots. The mock
+	 * skips the meta descriptor when it scans the SQ ring. */
+	mock_ena_hw_emulate_tx(&hw, ring, 1);
+	assert(ena_tx_poll_completions(ring, 4, &cleaned) == 1);
+	assert(cleaned == 1);
+	assert(ring->sq_descs_inflight == 0);
+	assert(ena_tx_free_space(ring) == 16);
+
+	assert(ena_ring_destroy_hw(ring) == 0);
+	ena_ring_free(ring);
+	ena_admin_fini(&adapter);
+
+	printf("[PASS] test_tx_submit_tso_meta_desc passed\n");
+}
+
+/* A TSO frame needs two free SQ slots. When the ring depth cannot hold
+ * a second metadata-plus-data pair, submit must return -EBUSY even
+ * though request IDs are still free. [Ticket ac1f94c400] */
+static void test_tx_submit_tso_slot_exhaustion(void)
+{
+	printf("[TEST] Running test_tx_submit_tso_slot_exhaustion...\n");
+
+	struct mock_ena_hw hw;
+	struct ena_adapter adapter;
+	struct ena_ring *ring = NULL;
+	struct ena_tx_pkt pkt;
+	uint16_t req_id;
+	unsigned int cleaned = 0;
+
+	assert(setup_adapter(&hw, &adapter) == 0);
+	assert(ena_ring_alloc(&adapter, 0, ENA_RING_TYPE_TX, 4, 4, &ring) == 0);
+	assert(ena_ring_create_hw(ring, 0) == 0);
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.phys_addr = 0x2000;
+	pkt.len = 2950;
+	pkt.tso_en = true;
+	pkt.mss = 1448;
+	pkt.header_len = 54;
+	pkt.l3_hdr_off = 14;
+	pkt.l3_hdr_len = 20;
+	pkt.l4_hdr_len_words = 5;
+
+	/* Depth 4 keeps one slot clear of the device head, so only one
+	 * TSO pair (2 slots) fits at a time. */
+	assert(ena_tx_submit(ring, &pkt, &req_id) == 0);
+	assert(ring->sq_descs_inflight == 2);
+	assert(ena_tx_free_space(ring) == 3);
+
+	/* A second TSO pair would need 4 of 3 usable slots: back off. */
+	assert(ena_tx_submit(ring, &pkt, &req_id) == -EBUSY);
+	assert(ring->sq_tail == 2);
+	assert(ring->sq_descs_inflight == 2);
+
+	/* The completion frees both slots, so the next pair fits. */
+	mock_ena_hw_emulate_tx(&hw, ring, 1);
+	assert(ena_tx_poll_completions(ring, 4, &cleaned) == 1);
+	assert(ring->sq_descs_inflight == 0);
+	assert(ena_tx_submit(ring, &pkt, &req_id) == 0);
+	assert(ring->sq_tail == 4);
+	assert(ring->sq_descs_inflight == 2);
+
+	assert(ena_ring_destroy_hw(ring) == 0);
+	ena_ring_free(ring);
+	ena_admin_fini(&adapter);
+
+	printf("[PASS] test_tx_submit_tso_slot_exhaustion passed\n");
+}
+
+/* A TSO pair that straddles the SQ wrap must keep the phase bits right:
+ * the metadata descriptor takes the old phase, the data descriptor the
+ * flipped one. [Ticket ac1f94c400] */
+static void test_tx_submit_tso_phase_wrap(void)
+{
+	printf("[TEST] Running test_tx_submit_tso_phase_wrap...\n");
+
+	struct mock_ena_hw hw;
+	struct ena_adapter adapter;
+	struct ena_ring *ring = NULL;
+	struct ena_tx_pkt pkt;
+	const struct ena_eth_io_tx_meta_desc *meta;
+	const struct ena_eth_io_tx_desc *desc;
+	uint16_t req_id;
+	unsigned int cleaned = 0;
+	int i;
+
+	assert(setup_adapter(&hw, &adapter) == 0);
+	assert(ena_ring_alloc(&adapter, 0, ENA_RING_TYPE_TX, 4, 4, &ring) == 0);
+	assert(ena_ring_create_hw(ring, 0) == 0);
+
+	memset(&pkt, 0, sizeof(pkt));
+	pkt.phys_addr = 0x3000;
+	pkt.len = 64;
+
+	/* Three plain frames fill slots 0..2. Tail sits at 3. */
+	for (i = 0; i < 3; i++)
+		assert(ena_tx_submit(ring, &pkt, &req_id) == 0);
+
+	/* Complete two of them. One slot stays in flight, so the next
+	 * TSO pair still fits the usable-slot budget. */
+	mock_ena_hw_emulate_tx(&hw, ring, 2);
+	assert(ena_tx_poll_completions(ring, 4, &cleaned) == 2);
+	assert(ring->sq_descs_inflight == 1);
+
+	pkt.tso_en = true;
+	pkt.mss = 1460;
+	pkt.header_len = 54;
+	pkt.l3_hdr_off = 14;
+	pkt.l3_hdr_len = 20;
+	pkt.l4_hdr_len_words = 5;
+	assert(ena_tx_submit(ring, &pkt, &req_id) == 0);
+
+	/* Meta lands on slot 3 with the old phase 1. The tail wraps
+	 * between the two descriptors, so the data descriptor on slot 0
+	 * carries the flipped phase 0. */
+	meta = (const struct ena_eth_io_tx_meta_desc *)ring->sq_virt;
+	desc = (const struct ena_eth_io_tx_desc *)ring->sq_virt;
+	assert(meta[3].len_ctrl & ENA_ETH_IO_TX_META_DESC_META_DESC_MASK);
+	assert(meta[3].len_ctrl & ENA_ETH_IO_TX_META_DESC_PHASE_MASK);
+	assert(desc[0].meta_ctrl & ENA_ETH_IO_TX_DESC_TSO_EN_MASK);
+	assert(!(desc[0].len_ctrl & ENA_ETH_IO_TX_DESC_PHASE_MASK));
+
+	/* Drain: the plain frame on slot 2, then the TSO pair. The mock
+	 * skips the meta descriptor on slot 3. */
+	mock_ena_hw_emulate_tx(&hw, ring, 1);
+	assert(ena_tx_poll_completions(ring, 4, &cleaned) == 1);
+	mock_ena_hw_emulate_tx(&hw, ring, 1);
+	assert(ena_tx_poll_completions(ring, 4, &cleaned) == 1);
+	assert(ring->sq_descs_inflight == 0);
+	assert(ena_tx_free_space(ring) == 4);
+
+	assert(ena_ring_destroy_hw(ring) == 0);
+	ena_ring_free(ring);
+	ena_admin_fini(&adapter);
+
+	printf("[PASS] test_tx_submit_tso_phase_wrap passed\n");
+}
+
 int main(void)
 {
 	printf("========================================\n");
@@ -453,9 +681,12 @@ int main(void)
 	test_tx_phase_flip_wrap();
 	test_tx_invalid_args();
 	test_tx_completion_cross_cpu_guard();
+	test_tx_submit_tso_meta_desc();
+	test_tx_submit_tso_slot_exhaustion();
+	test_tx_submit_tso_phase_wrap();
 
 	printf("========================================\n");
-	printf("ALL PHASE 5 TX TESTS PASSED (8/8)       \n");
+	printf("ALL PHASE 5 TX TESTS PASSED (11/11)      \n");
 	printf("========================================\n");
 	return 0;
 }

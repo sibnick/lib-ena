@@ -223,9 +223,10 @@ static void test_netdev_alloc_and_info_get(void)
 	assert(info.max_tx_queues == g_adapter.max_tx_queues);
 	assert(info.features & UK_NETDEV_F_PARTIAL_CSUM);
 	assert(info.features & UK_NETDEV_F_LRO);
-	/* The TX path sends no TSO metadata descriptor, so the driver
-	 * must not advertise TSO4. [Ticket 9efe01ed5f] */
-	assert(!(info.features & UK_NETDEV_F_TSO4));
+	/* The TX path now sends the TSO metadata descriptor with MSS
+	 * and header offsets, so the driver advertises TSO4.
+	 * [Ticket ac1f94c400] */
+	assert(info.features & UK_NETDEV_F_TSO4);
 	assert(info.hwaddr[0] == 0x52 && info.hwaddr[1] == 0x54);
 
 	teardown_test_adapter(&g_adapter);

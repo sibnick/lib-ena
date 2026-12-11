@@ -952,21 +952,37 @@ void mock_ena_hw_emulate_tx(struct mock_ena_hw *hw, struct ena_ring *ring,
 
 	for (i = 0; i < count; i++) {
 		const struct ena_eth_io_tx_desc *slot_desc;
+		unsigned int scan;
 
-		sq_idx = (ring->sq_head + (uint16_t)i) & (ring->sq_depth - 1);
+		/* Walk past metadata descriptors. The device posts no
+		 * completion for a TSO meta descriptor; the data
+		 * descriptor that follows carries the request ID.
+		 * [Ticket ac1f94c400] */
+		for (scan = 0; scan < ring->sq_depth; scan++) {
+			sq_idx = (ring->sq_head + (uint16_t)(i + scan)) &
+				 (ring->sq_depth - 1);
 
-		if (ring->is_llq && ring->push_buf_virt) {
-			size_t entry_size =
-			    ring->llq_entry_size ? ring->llq_entry_size : 128;
+			if (ring->is_llq && ring->push_buf_virt) {
+				size_t entry_size = ring->llq_entry_size
+							? ring->llq_entry_size
+							: 128;
 
-			slot_desc =
-			    (const struct ena_eth_io_tx_desc
-				 *)((const uint8_t *)ring->push_buf_virt +
-				    (size_t)sq_idx * entry_size);
-		} else {
-			slot_desc = &(
-			    (struct ena_eth_io_tx_desc *)ring->sq_virt)[sq_idx];
+				slot_desc =
+				    (const struct ena_eth_io_tx_desc
+					 *)((const uint8_t *)
+						ring->push_buf_virt +
+					    (size_t)sq_idx * entry_size);
+			} else {
+				slot_desc = &((struct ena_eth_io_tx_desc *)
+						  ring->sq_virt)[sq_idx];
+			}
+
+			if (!(slot_desc->len_ctrl &
+			      ENA_ETH_IO_TX_DESC_META_DESC_MASK))
+				break;
 		}
+		if (scan >= ring->sq_depth)
+			return;
 
 		req_id = (uint16_t)(((slot_desc->len_ctrl &
 				      ENA_ETH_IO_TX_DESC_REQ_ID_HI_MASK) >>
