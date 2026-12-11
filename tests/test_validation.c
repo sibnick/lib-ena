@@ -149,9 +149,9 @@ static void test_validation_t3_nano_profile(void)
 	assert(info.max_tx_queues >= 1);
 	assert(info.features & UK_NETDEV_F_PARTIAL_CSUM);
 	assert(info.features & UK_NETDEV_F_LRO);
-	/* TSO4: the TX path sends a metadata descriptor with MSS and
-	 * header offsets with each TSO frame. [Ticket ac1f94c400] */
-	assert(info.features & UK_NETDEV_F_TSO4);
+	/* TSO4 stays withdrawn: no cut segment reaches the
+	 * wire. [Ticket b18e3ff663] */
+	assert(!(info.features & UK_NETDEV_F_TSO4));
 
 	teardown_test_adapter(&g_adapter);
 	ena_netdev_free(netdev);

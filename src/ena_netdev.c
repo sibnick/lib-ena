@@ -684,12 +684,11 @@ static void ena_netdev_info_get(struct uk_netdev *dev,
 	info->nb_encap_rx = 0;
 	info->ioalign = ENA_NETDEV_IOALIGN;
 	info->in_queue_pairs = 1;
-	/* TSO4 works: with tso_en set, ena_tx_submit writes the 16-byte
-	 * metadata descriptor carrying MSS and header offsets before the
-	 * data descriptor, so the device segments the frame.
-	 * [Ticket ac1f94c400] */
-	info->features =
-	    UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO | UK_NETDEV_F_TSO4;
+	/* TSO4 stays withdrawn. ena_tx_submit writes the 16-byte
+	 * metadata descriptor and the device completes the pair, but
+	 * no cut segment reaches the wire on any queue.
+	 * [Ticket b18e3ff663] */
+	info->features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO;
 }
 
 static int ena_netdev_rxq_info_get(struct uk_netdev *dev,
@@ -1416,11 +1415,10 @@ static int ena_netdev_info_get(struct uk_netdev *dev,
 	info->min_mtu = ENA_MIN_MTU_LEN;
 	info->mtu = dev->adapter->mtu;
 	memcpy(info->hwaddr, dev->adapter->mac_addr, UK_NETDEV_MAC_ADDR_LEN);
-	/* TSO4: ena_tx_submit writes the metadata descriptor with MSS
-	 * and header offsets before each TSO data descriptor.
-	 * [Ticket ac1f94c400] */
-	info->features =
-	    UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO | UK_NETDEV_F_TSO4;
+	/* TSO4 stays withdrawn: the device completes metadata
+	 * descriptor pairs but emits no wire segments.
+	 * [Ticket b18e3ff663] */
+	info->features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO;
 
 	return 0;
 }
