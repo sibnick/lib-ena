@@ -444,6 +444,29 @@ static void test_ecam_scan(void)
 	assert(n == 2);
 
 	free(win);
+
+	/* Region that starts above bus 0: the MCFG base names the
+	 * start_bus region, so window offset 0 holds absolute bus 1.
+	 * An ENA at window bus 0 and another at window bus 2 must be
+	 * reported with absolute bus numbers 1 and 3. */
+	win = (uint8_t *)malloc(3 * MOCK_BUS_SIZE);
+	assert(win);
+	memset(win, 0xFF, 3 * MOCK_BUS_SIZE);
+	mock_win_plant(win, 0, 4, 0, MK_IDS(0x1D0F, 0xEC20), 0);
+	mock_win_plant(win, 2, 7, 0, MK_IDS(0x1D0F, 0xEC20), 0);
+
+	n = ena_pci_ecam_scan(win, 1, 3, hits, 8);
+	assert(n == 2);
+	assert(hits[0].bus == 1 && hits[0].dev == 4 && hits[0].func == 0);
+	assert(hits[1].bus == 3 && hits[1].dev == 7 && hits[1].func == 0);
+
+	/* Scanning only the first bus of the region finds only the
+	 * first device. */
+	n = ena_pci_ecam_scan(win, 1, 1, hits, 8);
+	assert(n == 1);
+	assert(hits[0].bus == 1);
+
+	free(win);
 	printf("[PASS] test_ecam_scan passed\n");
 }
 

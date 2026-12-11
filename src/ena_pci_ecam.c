@@ -263,6 +263,13 @@ void ena_pci_ecam_write32(volatile void *win, uint8_t bus, uint8_t dev,
 
 /* Config dword 0x00: low half = vendor, high half = device. */
 
+/*
+ * Scan buses start_bus..end_bus. The window starts at the region of
+ * start_bus, so each access uses the bus number relative to the
+ * window start. Hits record the absolute bus. The MCFG base address
+ * names the start_bus region, so this matches ECAM as the ACPI spec
+ * defines it. [Ticket f0ce614b47]
+ */
 int ena_pci_ecam_scan(const volatile void *win, uint8_t start_bus,
 		      uint8_t end_bus, struct ena_pci_scan_hit *hits,
 		      int max_hits)
@@ -274,9 +281,11 @@ int ena_pci_ecam_scan(const volatile void *win, uint8_t start_bus,
 		return 0;
 
 	for (bus = start_bus; bus <= end_bus; bus++) {
+		uint8_t rel = (uint8_t)(bus - start_bus);
+
 		for (dev = 0; dev < 32; dev++) {
 			uint32_t vd =
-			    ena_pci_ecam_read32(win, bus, dev, 0, 0x00);
+			    ena_pci_ecam_read32(win, rel, dev, 0, 0x00);
 
 			if ((vd & 0xFFFFu) == 0xFFFFu)
 				continue;
@@ -284,14 +293,14 @@ int ena_pci_ecam_scan(const volatile void *win, uint8_t start_bus,
 			/* Bit 7 of the header type marks a multi-function
 			 * device. Same rule as the ukbus port-I/O probe. */
 			nfunc = 1;
-			if ((ena_pci_ecam_read32(win, bus, dev, 0, 0x0C) >>
+			if ((ena_pci_ecam_read32(win, rel, dev, 0, 0x0C) >>
 			     16) &
 			    0x80u)
 				nfunc = 8;
 
 			for (func = 0; func < nfunc; func++) {
 				if (func > 0) {
-					vd = ena_pci_ecam_read32(win, bus, dev,
+					vd = ena_pci_ecam_read32(win, rel, dev,
 								 func, 0x00);
 					if ((vd & 0xFFFFu) == 0xFFFFu)
 						continue;
@@ -329,8 +338,12 @@ int ena_pci_ecam_scan(const volatile void *win, uint8_t start_bus,
 #include "ena.h"
 #include "ena_pci_ecam.h"
 
-/* The mapped ECAM window, or NULL to keep port I/O. */
+/* The mapped ECAM window, or NULL to keep port I/O. The MCFG base
+ * address names the start_bus region, so window offsets use the bus
+ * number relative to start_bus. Config callers pass absolute bus
+ * numbers; the accessors below subtract start_bus. */
 static volatile void *s_ecam_win;
+static uint8_t s_ecam_start_bus;
 
 /* One lock for the port-I/O address and data pair. A second core can
  * write the address port between this core's address write and its
@@ -362,7 +375,9 @@ uint32_t ena_pci_conf_read32(uint8_t bus, uint8_t dev, uint8_t func,
 	uint32_t val;
 
 	if (s_ecam_win)
-		return ena_pci_ecam_read32(s_ecam_win, bus, dev, func, reg);
+		return ena_pci_ecam_read32(s_ecam_win,
+					   (uint8_t)(bus - s_ecam_start_bus),
+					   dev, func, reg);
 
 	ena_spin_lock(&s_conf_lock);
 	uk_arch_x86_64_outl(ENA_PCI_CONFIG_ADDR,
@@ -378,7 +393,9 @@ void ena_pci_conf_write32(uint8_t bus, uint8_t dev, uint8_t func, uint32_t reg,
 			  uint32_t val)
 {
 	if (s_ecam_win) {
-		ena_pci_ecam_write32(s_ecam_win, bus, dev, func, reg, val);
+		ena_pci_ecam_write32(s_ecam_win,
+				     (uint8_t)(bus - s_ecam_start_bus), dev,
+				     func, reg, val);
 		return;
 	}
 
@@ -443,9 +460,9 @@ static void ena_pci_ecam_setup(void)
 		goto fallback;
 	}
 
-	/* Cover bus 0 through end_bus: the dword access path uses the
-	 * absolute bus number in its offset. */
-	span = ((uint64_t)info.end_bus + 1u) << 20;
+	/* The base address names the start_bus region. Cover
+	 * start_bus..end_bus only; offsets then stay relative. */
+	span = ((uint64_t)info.end_bus - info.start_bus + 1u) << 20;
 	win = ena_plat_map_mmio(info.base, span, "pci_ecam");
 	if (!win) {
 		reason = "ECAM window map failed";
@@ -453,6 +470,7 @@ static void ena_pci_ecam_setup(void)
 	}
 
 	s_ecam_win = (volatile void *)win;
+	s_ecam_start_bus = info.start_bus;
 	snprintf(s_snapshot_buf, sizeof(s_snapshot_buf),
 		 "pci: config path ecam base=0x%lx bus=%u-%u",
 		 (unsigned long)info.base, (unsigned)info.start_bus,
