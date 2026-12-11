@@ -565,9 +565,8 @@ static struct uk_netdev *mc_ena_netdev(void)
 #define MC_TSO_HDR 54
 #define MC_TSO_PAYLOAD (MC_TSO_MSS * MC_TSO_SEGMENTS)
 #define MC_TSO_FRAME (MC_TSO_HDR + MC_TSO_PAYLOAD)
-/* Full IPv4 total length of the GSO frame. The device rewrites it
- * per segment. It must not reach the checksum seed. [Ticket
- * ac1f94c400] */
+/* Full IPv4 total length of the GSO frame. The device rewrites
+ * it per segment. [Ticket ac1f94c400] */
 #define MC_TSO_TCP_LEN (20 + MC_TSO_PAYLOAD)
 #define MC_TSO_IP_LEN (20 + MC_TSO_TCP_LEN)
 #define MC_TSO_INTERVAL_NS ukarch_time_msec_to_nsec(250)
@@ -616,7 +615,6 @@ static int mc_tso_probe_send(struct uk_netdev *dev, uint16_t queue_id,
 	const struct uk_hwaddr *smac;
 	struct uk_netbuf *nb;
 	uint8_t *f;
-	uint32_t sum;
 	int ret;
 
 	smac = uk_netdev_hwaddr_get(dev);
@@ -662,19 +660,16 @@ static int mc_tso_probe_send(struct uk_netdev *dev, uint16_t queue_id,
 	mc_tso_put16(f + 48, 65535);
 
 	/* Payload: a fixed pattern. The device computes one TCP
-	 * checksum per segment from the partial sum below. */
+	 * checksum per segment. */
 	memset(f + MC_TSO_HDR, 0xA5, MC_TSO_PAYLOAD);
 
-	/* Pseudo-header partial sum in the checksum field, without
-	 * the TCP length. With l4_csum_partial and TSO the spec
-	 * forbids the length in the seed: the device adds each
-	 * segment's own header, payload and length, then complements
-	 * once per segment. [Ticket ac1f94c400] */
-	sum = mc_tso_csum_add(f + 26, 8, 0);
-	sum += 6;
-	while (sum >> 16)
-		sum = (sum & 0xFFFFu) + (sum >> 16);
-	mc_tso_put16(f + 50, (uint16_t)sum);
+	/* TCP checksum field stays zero. TSO turns the checksum
+	 * engines on with l4_csum_partial clear, so the device
+	 * computes one full L4 checksum per segment and overwrites
+	 * this field. An earlier probe wrote a pseudo-header seed
+	 * here for partial mode. That mode made the fabric drop
+	 * every cut segment. [Ticket b18e3ff663] */
+	mc_tso_put16(f + 50, 0);
 
 	nb->len = MC_TSO_FRAME;
 	nb->flags = UK_NETBUF_F_GSO_TCPV4 | UK_NETBUF_F_PARTIAL_CSUM;
