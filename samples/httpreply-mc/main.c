@@ -59,6 +59,18 @@ int uk_percore_heap_get(unsigned int i, __uptr *base, __sz *len);
  * Used by the DIAGNOSTIC probe-halt gate only. [Ticket da09e89ac1]
  */
 const char *ena_llq_verdict_snapshot(void);
+
+/*
+ * PCI config path snapshot. It lives in lib-ena (src/ena_pci_ecam.c).
+ * Used by the DIAGNOSTIC probe-halt gate only. [Ticket f0ce614b47]
+ */
+const char *ena_pci_config_path_snapshot(void);
+
+/*
+ * ECAM evidence snapshot: raw window dwords and the devices the dump
+ * found. Same gate, same reason. [Ticket f0ce614b47]
+ */
+const char *ena_pci_ecam_diag_snapshot(void);
 #include <lwip/timeouts.h>
 #include <lwip/netif.h>
 #include <lwip/etharp.h>
@@ -2152,6 +2164,11 @@ int main(int argc, char **argv)
 	 * tail before get-console-output polls it. Never build a
 	 * measured run with this option on.
 	 */
+	printf("httpreply-mc: [DIAGNOSTIC] %s\n",
+	       ena_pci_config_path_snapshot());
+	if (*ena_pci_ecam_diag_snapshot())
+		printf("httpreply-mc: [DIAGNOSTIC] %s\n",
+		       ena_pci_ecam_diag_snapshot());
 	printf("httpreply-mc: [DIAGNOSTIC] %s\n", ena_llq_verdict_snapshot());
 	printf("httpreply-mc: [DIAGNOSTIC] probe halt, no further output\n");
 	for (;;)

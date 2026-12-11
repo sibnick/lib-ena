@@ -2,6 +2,10 @@ $(eval $(call addlib_s,libena,$(CONFIG_LIBENA)))
 
 CINCLUDES-$(CONFIG_LIBENA) += -I$(LIBENA_BASE)/include
 
+# The ECAM path reads the EFI system table address from the platform
+# boot info (ukplat_bootinfo_get). [Ticket f0ce614b47]
+LIBENA_CINCLUDES-y += -I$(UK_PLAT_COMMON_BASE)/include
+
 # Raise the ENA library above the global -O2. Unikraft forces -fno-tree-sra
 # and -fno-tree-loop-distribute-patterns. Re-enable SRA for the datapath.
 # These flags come after the global CFLAGS, so they win.
@@ -18,6 +22,11 @@ LIBENA_SRCS-y += $(LIBENA_BASE)/src/ena_com.c
 # Phase 2 sources (Admin Queue and AENQ subsystem).
 LIBENA_SRCS-y += $(LIBENA_BASE)/src/ena_admin.c
 LIBENA_SRCS-y += $(LIBENA_BASE)/src/ena_plat.c
+
+# PCI config path selection: ECAM (ACPI MCFG) with port-I/O fallback.
+# Compiled whenever the library is on. The CONFIG_LIBENA_PCI_ECAM
+# switch gates the ECAM discovery inside the file. [Ticket f0ce614b47]
+LIBENA_SRCS-y += $(LIBENA_BASE)/src/ena_pci_ecam.c
 
 # Phase 3 sources (device initialization and capability negotiation).
 LIBENA_SRCS-y += $(LIBENA_BASE)/src/ena_init.c
