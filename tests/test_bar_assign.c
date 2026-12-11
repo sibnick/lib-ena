@@ -290,37 +290,73 @@ static void test_aperture_pick(void)
 
 	memset(occ, 0, sizeof(occ));
 
-	/* Map: RAM to 0xA0000000, nothing else. A 64-bit ask lands
-	 * at 4 GiB. */
+	/* Map: RAM to 0xA0000000, nothing else. A 64-bit ask with
+	 * natural alignment lands at 4 GiB. */
 	occ[0] = (struct ena_mem_range){0, 0xA0000000ULL, 1};
-	r = ena_mem_first_free(occ, 1, 0x400000, 0x100000000ULL, 0, &align);
+	r = ena_mem_first_free(occ, 1, 0x400000, 0x100000000ULL, 0, 0, &align);
 	assert(r == 0x100000000ULL);
 	assert(align == 0x400000);
+
+	/* Fixed 1 MiB alignment, as the glue asks for it. */
+	r = ena_mem_first_free(occ, 1, 0x300000, 0x100000000ULL, 0, 0x100000,
+			       &align);
+	assert(r == 0x100000000ULL);
+	assert(align == 0x100000);
 
 	/* The ECAM window above 4 GiB is occupied: a search that
 	 * starts inside it skips past and keeps the alignment. */
 	occ[1] = (struct ena_mem_range){0x140000000ULL,
 					0x140000000ULL + (43ULL << 20), 0};
-	r = ena_mem_first_free(occ, 2, 0x400000, 0x140000000ULL, 0, &align);
-	assert(r == 0x140000000ULL + (44ULL << 20)); /* next 4 MiB block */
-
-	/* 32-bit BARs force the hole below 4 GiB: the search starts
-	 * above the top of RAM. */
-	r = ena_mem_first_free(occ, 2, 0x400000, 0xA0000000ULL, 0x100000000ULL,
+	r = ena_mem_first_free(occ, 2, 0x300000, 0x140000000ULL, 0, 0x100000,
 			       &align);
+	assert(r == 0x140000000ULL + (43ULL << 20));
+
+	/* The 32-bit path starts at 1 MiB and the RAM ranges walk
+	 * the candidate to the top of RAM. */
+	r = ena_mem_first_free(occ, 2, 0x300000, 0x100000, 0x100000000ULL,
+			       0x100000, &align);
 	assert(r == 0xA0000000ULL);
 
 	/* An occupied hole is skipped, alignment is kept. */
 	occ[2] = (struct ena_mem_range){0xA0000000ULL, 0xB0000000ULL, 0};
-	r = ena_mem_first_free(occ, 3, 0x400000, 0xA0000000ULL, 0x100000000ULL,
-			       &align);
+	r = ena_mem_first_free(occ, 3, 0x300000, 0xA0000000ULL, 0x100000000ULL,
+			       0x100000, &align);
 	assert(r == 0xB0000000ULL);
 
 	/* No aligned span fits below the bound: the search would have
 	 * to start at 4 GiB exactly. */
 	assert(ena_mem_first_free(occ, 3, 0x40000000, 0xC0000001ULL,
-				  0x100000000ULL, &align) == 0);
+				  0x100000000ULL, 0x100000, &align) == 0);
 	printf("[PASS] test_aperture_pick passed\n");
+}
+
+/* The c7a.large shape: 4 GiB RAM reaches the top of the low window,
+ * the fixed blocks sit above it, and only the gaps between them can
+ * hold the aperture. */
+static void test_aperture_c7a_hole(void)
+{
+	struct ena_mem_range occ[7];
+	uint64_t align = 0, r;
+
+	occ[0] = (struct ena_mem_range){0, 0xA0000, 1};
+	occ[1] = (struct ena_mem_range){0x100000, 0xFEBE0000ULL, 1};
+	occ[2] = (struct ena_mem_range){0xFEC00000, 0xFEC01000, 0};
+	occ[3] = (struct ena_mem_range){0xFED00000, 0xFED01000, 0};
+	occ[4] = (struct ena_mem_range){0xFED40000, 0xFED80000, 0};
+	occ[5] = (struct ena_mem_range){0xFEE00000, 0xFEE01000, 0};
+	occ[6] = (struct ena_mem_range){0xFFF00000, 0x100000000ULL, 0};
+
+	r = ena_mem_first_free(occ, 7, 0x300000, 0x100000, 0x100000000ULL,
+			       0x100000, &align);
+	assert(r == 0xFEF00000ULL);
+	assert(r + 0x300000 <= 0xFFF00000ULL);
+
+	/* RAM pressed up to the BIOS shadow leaves no room below
+	 * the bound. */
+	occ[1].end = 0xFFE00000ULL;
+	assert(ena_mem_first_free(occ, 7, 0x300000, 0x100000, 0x100000000ULL,
+				  0x100000, &align) == 0);
+	printf("[PASS] test_aperture_c7a_hole passed\n");
 }
 
 static void test_mem_top(void)
@@ -480,17 +516,16 @@ static void test_pipeline_c7a(void)
 	/* 64K + 4K, gap to 1 MiB, 1 MiB pair, 16 KiB pair. */
 	assert(total == 0x204000);
 
-	ap_size = 0x100000;
-	while (ap_size < total)
-		ap_size <<= 1;
-	assert(ap_size == 0x400000);
+	/* The glue rounds the span to the 1 MiB bridge granularity. */
+	ap_size = (total + 0xFFFFFU) & ~0xFFFFFULL;
+	assert(ap_size == 0x300000);
 
 	/* Map: RAM to 0xA0000000, ECAM at 5 GiB. */
 	occ[0] = (struct ena_mem_range){0, 0xA0000000ULL, 1};
 	occ[1] = (struct ena_mem_range){0x140000000ULL,
 					0x140000000ULL + (43ULL << 20), 0};
-	ap = ena_mem_first_free(occ, 2, ap_size, 0xA0000000ULL, 0x100000000ULL,
-				&align);
+	ap = ena_mem_first_free(occ, 2, ap_size, 0x100000, 0x100000000ULL,
+				0x100000, &align);
 	assert(ap == 0xA0000000ULL);
 	assert(ap >= ena_mem_top(occ, 2, 1)); /* above all RAM */
 	assert(ap + ap_size <= 0x100000000ULL);
@@ -531,6 +566,7 @@ int main(void)
 	test_size_from_mask();
 	test_needs_assign_passthrough();
 	test_aperture_pick();
+	test_aperture_c7a_hole();
 	test_mem_top();
 	test_bridge_chain();
 	test_bridge_window();

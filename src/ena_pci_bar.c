@@ -152,15 +152,21 @@ uint64_t ena_mem_top(const struct ena_mem_range *regs, int n, int ram_only)
 
 uint64_t ena_mem_first_free(const struct ena_mem_range *occ, int n,
 			    uint64_t size, uint64_t min_start, uint64_t max_end,
-			    uint64_t *align_out)
+			    uint64_t align, uint64_t *align_out)
 {
-	uint64_t align = next_pow2(
-	    size > ENA_PCI_BAR_MIN_APERTURE ? size : ENA_PCI_BAR_MIN_APERTURE);
-	uint64_t cand = align_up(min_start, align);
+	uint64_t cand;
 	int i, iter;
 
-	if (size == 0 || align == 0)
+	if (size == 0)
 		return 0;
+	if (align == 0) {
+		align = next_pow2(size > ENA_PCI_BAR_MIN_APERTURE
+				      ? size
+				      : ENA_PCI_BAR_MIN_APERTURE);
+	}
+	cand = align_up(min_start, align);
+	if (cand < min_start)
+		return 0; /* wrapped: no address room */
 
 	/* Walk forward over every occupied range the candidate still
 	 * touches. max_end bounds the search, 0 means no bound. */
@@ -173,6 +179,8 @@ uint64_t ena_mem_first_free(const struct ena_mem_range *occ, int n,
 		for (i = 0; i < n; i++) {
 			if (occ[i].start < cand + size && occ[i].end > cand) {
 				cand = align_up(occ[i].end, align);
+				if (cand < occ[i].end)
+					return 0; /* wrapped */
 				moved = 1;
 				break;
 			}
@@ -441,10 +449,12 @@ static void bar_fail(const char *reason)
 	ena_err("%s", s_bar_line);
 }
 
-/* Collect the boot memory map into the occupied table. Every
- * described range counts, so the aperture lands in space the
- * firmware left undefined. is_ram marks RAM-backed types for the
- * top-of-RAM rule. */
+/* Collect the RAM-backed boot memory map into the occupied table.
+ * Only RAM is untouchable: the aperture must be MMIO, and the UEFI
+ * map describes the whole 32-bit hole and the ACPI and runtime
+ * blocks as reserved. Occupying only RAM lets the carve land in
+ * non-RAM space, the same class of space firmware assigns BARs
+ * from. RAM-backed types stay out, kernel image included. */
 static int collect_memmap(struct ena_mem_range *occ, int max)
 {
 	const struct ukplat_bootinfo *bi = ukplat_bootinfo_get();
@@ -457,26 +467,32 @@ static int collect_memmap(struct ena_mem_range *occ, int max)
 		const struct ukplat_memregion_desc *m = &bi->mrds.mrds[i];
 		uint16_t t = m->type;
 
+		if (t != UKPLAT_MEMRT_FREE && t != UKPLAT_MEMRT_KERNEL &&
+		    t != UKPLAT_MEMRT_INITRD && t != UKPLAT_MEMRT_DEVICETREE &&
+		    t != UKPLAT_MEMRT_STACK)
+			continue;
 		occ[n].start = (uint64_t)m->pbase;
 		occ[n].end = (uint64_t)m->pbase + (uint64_t)m->len;
-		occ[n].is_ram =
-		    (t == UKPLAT_MEMRT_FREE || t == UKPLAT_MEMRT_KERNEL ||
-		     t == UKPLAT_MEMRT_INITRD || t == UKPLAT_MEMRT_DEVICETREE ||
-		     t == UKPLAT_MEMRT_STACK);
+		occ[n].is_ram = 1;
 		n++;
 	}
 	return n;
 }
 
-/* Add the ranges the map may not carry: the mapped ECAM windows,
- * the legacy BIOS and interrupt-aperture blocks, and the BARs the
- * firmware already assigned on the host buses 0 to 3. */
+/* Add the ranges RAM-carving still may not touch: the mapped ECAM
+ * windows, the fixed legacy and local-APIC blocks with exact
+ * extents, and the BARs the firmware already assigned on the host
+ * buses 0 to 3. */
 static int collect_avoids(const struct ena_pci_cfg_io *io,
 			  struct ena_mem_range *occ, int n, int max)
 {
 	static const uint64_t fixed[][2] = {
-	    {0xA0000, 0x100000},      /* video BIOS window */
-	    {0xFEC00000, 0xFFF00000}, /* I/O-APIC and LAPIC */
+	    {0xA0000, 0x100000},       /* video BIOS window */
+	    {0xFEC00000, 0xFEC01000},  /* I/O-APIC */
+	    {0xFED00000, 0xFED01000},  /* HPET */
+	    {0xFED40000, 0xFED80000},  /* PIIX4 and SMM */
+	    {0xFEE00000, 0xFEE01000},  /* local APIC */
+	    {0xFFF00000, 0x100000000}, /* BIOS shadow */
 	};
 	uint8_t bus, dev, func, nfunc;
 	int i;
@@ -590,23 +606,31 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 	}
 	total = ena_pci_bar_place_span(size);
 
-	/* 2. Pick the aperture: never RAM, never a described
-	 * range, and below 4 GiB when any BAR is 32-bit. */
+	/* 2. Pick the aperture: never RAM, never ECAM, never a
+	 * fixed legacy block, never a BAR the firmware assigned,
+	 * and below 4 GiB when any BAR is 32-bit. The aperture
+	 * needs the 1 MiB bridge granularity, not a power-of-two
+	 * size: a bridge window decodes any base and limit at that
+	 * granularity. */
 	nocc = collect_memmap(occ, ENA_BAR_AVOID_MAX - 64);
 	nocc = collect_avoids(&io, occ, nocc, ENA_BAR_AVOID_MAX);
 	top_ram = ena_mem_top(occ, nocc, 1);
 
-	ap_size = next_pow2(total > ENA_PCI_BAR_MIN_APERTURE
-				? total
-				: ENA_PCI_BAR_MIN_APERTURE);
-	if (want64)
-		ap = ena_mem_first_free(
-		    occ, nocc, ap_size,
-		    top_ram > ENA_PCI_BAR_4G ? top_ram : ENA_PCI_BAR_4G, 0,
-		    &align);
+	if (total < ENA_PCI_BAR_MIN_APERTURE)
+		total = ENA_PCI_BAR_MIN_APERTURE;
+	ap_size = align_up(total, ENA_PCI_BAR_WIN_GRAN);
+	if (want64) {
+		uint64_t low =
+		    top_ram > ENA_PCI_BAR_4G ? top_ram : ENA_PCI_BAR_4G;
+
+		ap = ena_mem_first_free(occ, nocc, ap_size,
+					align_up(low, ENA_PCI_BAR_WIN_GRAN), 0,
+					ENA_PCI_BAR_WIN_GRAN, &align);
+	}
 	if (ap == 0)
-		ap = ena_mem_first_free(occ, nocc, ap_size, top_ram,
-					ENA_PCI_BAR_4G, &align);
+		ap = ena_mem_first_free(occ, nocc, ap_size,
+					ENA_PCI_BAR_WIN_GRAN, ENA_PCI_BAR_4G,
+					ENA_PCI_BAR_WIN_GRAN, &align);
 	if (ap == 0) {
 		bar_fail("no free aperture in memory map");
 		return -ENOSPC;

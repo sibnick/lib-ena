@@ -95,15 +95,15 @@ uint64_t ena_mem_top(const struct ena_mem_range *regs, int n, int ram_only);
 
 /*
  * First free aligned span in [min_start, max_end) that overlaps no
- * occupied range. The span is size bytes at a natural power-of-two
- * alignment of at least 1 MiB, so a bridge window can decode it.
- * The walk skips forward over each occupied range it meets. Pass
- * max_end 0 for no upper bound. Return the start address and store
- * the alignment in align_out, or 0 when no span fits.
+ * occupied range. The walk skips forward over each occupied range it
+ * meets. Pass align 0 for natural power-of-two alignment of the
+ * size, or a fixed power-of-two alignment. Pass max_end 0 for no
+ * upper bound. Return the start address and store the used alignment
+ * in align_out, or 0 when no span fits.
  */
 uint64_t ena_mem_first_free(const struct ena_mem_range *occ, int n,
 			    uint64_t size, uint64_t min_start, uint64_t max_end,
-			    uint64_t *align_out);
+			    uint64_t align, uint64_t *align_out);
 
 /*
  * Exact span the BARs need: lay the sized BARs from offset 0 the
