@@ -120,6 +120,11 @@ struct ena_admin_feature_offload_desc {
 	uint32_t rx_enabled;
 };
 
+/* TX offload bits (struct ena_admin_feature_offload_desc.tx). */
+#define ENA_ADMIN_OFFLOAD_TX_L3_CSUM_IPV4 (1u << 0)
+#define ENA_ADMIN_OFFLOAD_TX_L4_IPV4_CSUM_PART (1u << 1)
+#define ENA_ADMIN_OFFLOAD_TX_TSO_IPV4 (1u << 5)
+
 /* SET_FEATURE payload for ENA_ADMIN_MTU. */
 struct ena_admin_set_feature_mtu_desc {
 	uint32_t mtu;

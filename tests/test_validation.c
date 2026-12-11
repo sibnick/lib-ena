@@ -81,13 +81,15 @@ static void *mock_rx_alloc_fail_cb(void *arg, uint64_t *phys_out,
 	return NULL;
 }
 
-static int setup_test_adapter(struct mock_ena_hw *hw,
-			      struct ena_adapter *adapter, uint16_t mtu,
-			      uint32_t max_mtu)
+static int setup_test_adapter_caps(struct mock_ena_hw *hw,
+				   struct ena_adapter *adapter, uint16_t mtu,
+				   uint32_t max_mtu, uint32_t tx_caps)
 {
 	mock_ena_hw_init(hw);
 	if (max_mtu > 0)
 		hw->dev_max_mtu = max_mtu;
+	if (tx_caps != 0)
+		hw->dev_offload_tx_caps = tx_caps;
 	ena_admin_set_db_hook(mock_ena_hw_aq_doorbell_hook, hw);
 
 	int ret = ena_device_init_scaffold(adapter, hw->bar0, sizeof(hw->bar0));
@@ -107,6 +109,13 @@ static int setup_test_adapter(struct mock_ena_hw *hw,
 	adapter->tx_rings =
 	    test_calloc(adapter->max_tx_queues, sizeof(struct ena_ring *));
 	return 0;
+}
+
+static int setup_test_adapter(struct mock_ena_hw *hw,
+			      struct ena_adapter *adapter, uint16_t mtu,
+			      uint32_t max_mtu)
+{
+	return setup_test_adapter_caps(hw, adapter, mtu, max_mtu, 0);
 }
 
 static void teardown_test_adapter(struct ena_adapter *adapter)
@@ -149,9 +158,65 @@ static void test_validation_t3_nano_profile(void)
 	assert(info.max_tx_queues >= 1);
 	assert(info.features & UK_NETDEV_F_PARTIAL_CSUM);
 	assert(info.features & UK_NETDEV_F_LRO);
-	/* TSO4 stays withdrawn: no cut segment reaches the
-	 * wire. [Ticket b18e3ff663] */
+	/* The mock device advertises tso_ipv4 in its offload
+	 * descriptor, so the driver advertises TSO4.
+	 * [Ticket b18e3ff663] */
+	assert(info.features & UK_NETDEV_F_TSO4);
+
+	teardown_test_adapter(&g_adapter);
+	ena_netdev_free(netdev);
+}
+
+/* 1a. A device without tso_ipv4 must turn TSO4 off, and the TX path
+ * must refuse a GSO frame before it writes a descriptor. The c6i
+ * device answers tx_caps 0x00000003. [Ticket b18e3ff663] */
+static void test_validation_gso_device_without_tso(void)
+{
+	struct uk_netdev *netdev;
+	struct uk_netdev_conf conf;
+	struct uk_netdev_info info;
+	struct uk_netbuf nb;
+	struct ena_ring *ring;
+	uint8_t frame[54 + 2896];
+
+	assert(setup_test_adapter_caps(&g_hw, &g_adapter, 1500, 1500, 0x03u) ==
+	       0);
+	assert(g_adapter.offload_tx_caps == 0x03u);
+
+	netdev = ena_netdev_alloc(&g_adapter);
+	assert(netdev != NULL);
+	assert(netdev->ops->info_get(netdev, &info) == 0);
+	assert(info.features & UK_NETDEV_F_PARTIAL_CSUM);
 	assert(!(info.features & UK_NETDEV_F_TSO4));
+
+	memset(&conf, 0, sizeof(conf));
+	conf.nb_rx_queues = 1;
+	conf.nb_tx_queues = 1;
+	assert(netdev->ops->configure(netdev, &conf) == 0);
+	assert(netdev->ops->rxq_configure(netdev, 0, 32, NULL) == 0);
+	assert(netdev->ops->txq_configure(netdev, 0, 32, NULL) == 0);
+	assert(netdev->ops->dev_start(netdev) == 0);
+	ring = g_adapter.tx_rings[0];
+
+	memset(frame, 0, sizeof(frame));
+	frame[12] = 0x08;
+	frame[13] = 0x00;      /* ethertype IPv4 */
+	frame[14] = 0x45;      /* IPv4, IHL = 5 words */
+	frame[14 + 9] = 6;     /* next protocol TCP */
+	frame[34 + 12] = 0x50; /* TCP data offset = 5 words */
+
+	memset(&nb, 0, sizeof(nb));
+	nb.flags = UK_NETBUF_F_GSO_TCPV4 | UK_NETBUF_F_PARTIAL_CSUM;
+	nb.data = frame;
+	nb.len = sizeof(frame);
+	nb.phys_addr = 0x1000000;
+	nb.gso_size = 1448;
+	nb.header_len = 54;
+
+	/* The TX path drops the frame: no metadata descriptor, no
+	 * oversized frame on the ring. */
+	assert(netdev->ops->txq_xmit(netdev, 0, &nb) < 0);
+	assert(ring->sq_tail == 0);
 
 	teardown_test_adapter(&g_adapter);
 	ena_netdev_free(netdev);
@@ -2162,6 +2227,7 @@ int main(void)
 	test_register_teardown(test_validation_teardown);
 
 	RUN_TEST(test_validation_t3_nano_profile);
+	RUN_TEST(test_validation_gso_device_without_tso);
 	RUN_TEST(test_validation_gso_tso_meta_desc);
 	RUN_TEST(test_validation_gso_bytes_match_upstream);
 	RUN_TEST(test_validation_end_to_end_throughput);
