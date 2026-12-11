@@ -544,6 +544,7 @@ static struct uk_netdev *mc_ena_netdev(void)
 }
 
 #if CONFIG_APPHTTPREPLYMC_TSO_PROBE
+#include <ena_netdev.h>
 /*
  * TSO probe (diagnostic variant). lwIP never emits GSO netbufs: the
  * port copies every pbuf into a fresh netbuf before transmit, so stack
@@ -606,6 +607,37 @@ static uint16_t mc_tso_csum_finish(uint32_t sum)
 	while (sum >> 16)
 		sum = (sum & 0xFFFFu) + (sum >> 16);
 	return (uint16_t)~sum;
+}
+
+/* Read the device-side counters that the GET_STATS admin command
+ * maintains. The delta across the probe burst shows what the device
+ * put on the wire: 24 whole frames, 72 cut segments, or nothing.
+ * [Ticket b18e3ff663] */
+static void mc_tso_dev_stats(struct uk_netdev *dev, unsigned int core,
+			     const char *phase)
+{
+	uint64_t rx_drops = 0, tx_drops = 0, rx_pkts = 0, tx_pkts = 0;
+	uint64_t eni[5] = {0, 0, 0, 0, 0};
+	int eni_valid = 0;
+	int ret;
+
+	ret = ena_netdev_dev_stats(dev, &rx_drops, &tx_drops, &rx_pkts,
+				   &tx_pkts, eni, &eni_valid);
+	if (ret != 0) {
+		printf("httpreply-mc: tso-probe c%u: device stats %s:"
+		       " read failed ret=%d\n",
+		       core, phase, ret);
+		return;
+	}
+	printf("httpreply-mc: tso-probe c%u: device stats %s: tx_pkts=%llu"
+	       " tx_drops=%llu rx_pkts=%llu rx_drops=%llu",
+	       core, phase, (unsigned long long)tx_pkts,
+	       (unsigned long long)tx_drops, (unsigned long long)rx_pkts,
+	       (unsigned long long)rx_drops);
+	if (eni_valid)
+		printf(" eni_bwout=%llu eni_pps=%llu",
+		       (unsigned long long)eni[1], (unsigned long long)eni[2]);
+	printf("\n");
 }
 
 static int mc_tso_probe_send(struct uk_netdev *dev, uint16_t queue_id,
@@ -694,6 +726,7 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 	static bool stop[MC_MAX_WORKERS];
 	static bool pending[MC_MAX_WORKERS];
 	static bool gate_open[MC_MAX_WORKERS];
+	static bool baseline[MC_MAX_WORKERS];
 	static ip4_addr_t dst[MC_MAX_WORKERS];
 	const struct eth_addr *mac = NULL;
 	struct uk_netdev *dev;
@@ -746,6 +779,13 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 	if (!dev || !netif_default)
 		return;
 
+	/* Baseline device counters before the first frame. [Ticket
+	 * b18e3ff663] */
+	if (sent[core] == 0 && !baseline[core]) {
+		baseline[core] = true;
+		mc_tso_dev_stats(dev, core, "baseline");
+	}
+
 	cs = lwip_get_core_state();
 	for (i = 0; i < ARP_TABLE_SIZE; i++) {
 		struct etharp_entry *e = &cs->arp_table[i];
@@ -771,17 +811,20 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 	if (ret >= 0) {
 		sent[core]++;
 		if (sent[core] >=
-		    (unsigned int)CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES)
+		    (unsigned int)CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES) {
 			printf("httpreply-mc: tso-probe c%u: sent %u GSO"
 			       " frames, MSS %u, %u segments\n",
 			       core, sent[core], (unsigned int)MC_TSO_MSS,
 			       (unsigned int)(sent[core] * MC_TSO_SEGMENTS));
-		else if ((sent[core] % MC_TSO_PROBE_PROGRESS_EVERY) == 0)
+			mc_tso_dev_stats(dev, core, "done");
+		} else if ((sent[core] % MC_TSO_PROBE_PROGRESS_EVERY) == 0) {
 			printf("httpreply-mc: tso-probe c%u: progress %u/%u"
 			       " frames\n",
 			       core, sent[core],
 			       (unsigned int)
 				   CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES);
+			mc_tso_dev_stats(dev, core, "progress");
+		}
 	} else {
 		printf(
 		    "httpreply-mc: tso-probe c%u: send failed ret=%d at frame"

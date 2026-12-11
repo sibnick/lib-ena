@@ -40,6 +40,15 @@ off, so the device sends all RX to queue 0, the gate lands on core 0,
 and the probe sends from queue 0 like run 8. The client now also
 copies the guest netlog (GET /__log) into netlog.txt, and the script
 polls the console until the probe completion line shows.
+
+Defect b18e3ff663 runs. Fix run 1 (branch bugfix/b18e3ff663-tso-wire,
+check-ins f0b17e3c99 and ee9b76c7e0, target 172.31.16.157): the driver
+keeps l4_csum_partial clear on TSO frames, like upstream ena_tx_csum.
+The console shows 24 frames sent from queue 0. The capture again held
+zero 1354 B segments. FAIL. Run 2 adds device-side counter sampling
+(GET_STATS tx_pkts and tx_drops) at the baseline, each progress line,
+and after the last frame. The deltas show what the device put on the
+wire: 24 whole frames, 72 cut segments, or nothing.
 """
 
 import json
@@ -370,7 +379,7 @@ def main():
             console = fetch_console(
                 target_id, SAMPLE_DIR / f"tso_probe_console_{DATE_STR}.txt"
             )
-            if "GSO frames" in console or "send failed" in console:
+            if "device stats done" in console or "send failed" in console:
                 break
             print(
                 f"[INFO] Probe end not in console yet "
