@@ -215,6 +215,26 @@ int ena_init_set_host_info(struct ena_adapter *adapter)
 
 	memset(base, 0, ENA_INIT_HOST_INFO_SIZE);
 	info = (struct ena_admin_host_info *)base;
+#ifdef CONFIG_LIBENA_HOST_INFO_LINUX_IDENTITY
+	/* Linux-style identity. os_type LINUX, module type 'g', a
+	 * plausible kernel version, and the host feature bits the
+	 * spec header defines, like upstream ena_config_host_info.
+	 * Experiment switch for [Ticket 50409718fd]. */
+	info->os_type = ENA_ADMIN_OS_LINUX;
+	ena_copy_str((char *)info->os_dist_str, sizeof(info->os_dist_str),
+		     ENA_INIT_OS_NAME);
+	ena_copy_str((char *)info->kernel_ver_str, sizeof(info->kernel_ver_str),
+		     ENA_INIT_LINUX_IDENTITY_KERNEL_STR);
+	info->kernel_ver = ENA_INIT_LINUX_IDENTITY_KERNEL_VER;
+	info->driver_version = ENA_INIT_PACK_DRIVER_VERSION(
+	    ENA_INIT_DRIVER_VERSION_MAJOR, ENA_INIT_DRIVER_VERSION_MINOR,
+	    ENA_INIT_DRIVER_VERSION_SUBMINOR,
+	    ENA_INIT_LINUX_IDENTITY_MODULE_TYPE);
+	info->driver_supported_features = ENA_INIT_LINUX_IDENTITY_FEATURES;
+	ena_info(
+	    "host info: linux identity os_type=%u module=g features=0x%08x",
+	    info->os_type, info->driver_supported_features);
+#else
 	info->os_type = ENA_ADMIN_OS_DPDK;
 	ena_copy_str((char *)info->os_dist_str, sizeof(info->os_dist_str),
 		     ENA_INIT_OS_NAME);
@@ -223,6 +243,9 @@ int ena_init_set_host_info(struct ena_adapter *adapter)
 	info->driver_version = ENA_INIT_PACK_DRIVER_VERSION(
 	    ENA_INIT_DRIVER_VERSION_MAJOR, ENA_INIT_DRIVER_VERSION_MINOR,
 	    ENA_INIT_DRIVER_VERSION_SUBMINOR, ENA_INIT_DRIVER_MODULE_TYPE);
+	ena_info("host info: dpdk identity os_type=%u features=0x%08x",
+		 info->os_type, info->driver_supported_features);
+#endif
 	info->ena_spec_version = ENA_INIT_ENA_SPEC_VERSION;
 	info->num_cpus = 1;
 
@@ -485,13 +508,15 @@ int ena_init_run(struct ena_adapter *adapter, uint32_t mtu)
 	if (ret)
 		return ret;
 
-	/* Best-effort: record the device TX offload capability word.
-	 * [Ticket b18e3ff663] */
-	ena_init_get_offload_caps(adapter);
-
 	ret = ena_init_set_host_info(adapter);
 	if (ret)
 		return ret;
+
+	/* Best-effort: record the device TX offload capability word.
+	 * Read after SET_HOST_INFO: the device may size its reported
+	 * feature words by the identity it was just given. [Ticket
+	 * b18e3ff663, 50409718fd] */
+	ena_init_get_offload_caps(adapter);
 
 	/* Best-effort: enable AENQ events (keep-alive carries the
 	 * device-side drop counters). [Ticket 1152cbcaca] */
