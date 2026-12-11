@@ -71,6 +71,19 @@ const char *ena_pci_config_path_snapshot(void);
  * found. Same gate, same reason. [Ticket f0ce614b47]
  */
 const char *ena_pci_ecam_diag_snapshot(void);
+
+/*
+ * BAR assign verdict snapshot. It lives in lib-ena
+ * (src/ena_pci_bar.c). Same gate, same reason. [Ticket e6cded59ef]
+ */
+const char *ena_pci_bar_assign_snapshot(void);
+
+/*
+ * Offload caps snapshot ("offload: tx_caps=..."). It lives in
+ * lib-ena (src/ena_init.c). Same gate, same reason.
+ * [Ticket 50409718fd]
+ */
+const char *ena_offload_caps_snapshot(void);
 #include <lwip/timeouts.h>
 #include <lwip/netif.h>
 #include <lwip/etharp.h>
@@ -2169,6 +2182,12 @@ int main(int argc, char **argv)
 	if (*ena_pci_ecam_diag_snapshot())
 		printf("httpreply-mc: [DIAGNOSTIC] %s\n",
 		       ena_pci_ecam_diag_snapshot());
+	if (*ena_pci_bar_assign_snapshot())
+		printf("httpreply-mc: [DIAGNOSTIC] %s\n",
+		       ena_pci_bar_assign_snapshot());
+	if (*ena_offload_caps_snapshot())
+		printf("httpreply-mc: [DIAGNOSTIC] %s\n",
+		       ena_offload_caps_snapshot());
 	printf("httpreply-mc: [DIAGNOSTIC] %s\n", ena_llq_verdict_snapshot());
 	printf("httpreply-mc: [DIAGNOSTIC] probe halt, no further output\n");
 	for (;;)

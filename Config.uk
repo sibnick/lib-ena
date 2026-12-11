@@ -37,6 +37,20 @@ config LIBENA_PCI_ECAM
 	  reason line and keeps the legacy port-I/O path. Leave this on
 	  unless debugging the config path itself.
 
+config LIBENA_PCI_BAR_ASSIGN
+	bool "Assign device BARs over ECAM when firmware left them unset"
+	depends on LIBENA_PCI_ECAM
+	default y
+	help
+	  UEFI firmware on Nitro v4 and newer does not assign the BARs
+	  of the ENA behind the native fabric. When the ECAM scan binds
+	  a device whose BAR0 carries no address, the driver sizes the
+	  BARs, picks a free MMIO aperture from the boot memory map,
+	  opens the bridge windows to it, writes the BARs, and checks
+	  the readback. Devices whose BARs are already set are never
+	  touched, so BIOS and older-generation boots keep the current
+	  path. [Ticket e6cded59ef]
+
 config LIBENA_MAX_QUEUES
 	int "Maximum IO Queues per Device"
 	default 8

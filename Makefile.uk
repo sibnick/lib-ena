@@ -28,6 +28,11 @@ LIBENA_SRCS-y += $(LIBENA_BASE)/src/ena_plat.c
 # switch gates the ECAM discovery inside the file. [Ticket f0ce614b47]
 LIBENA_SRCS-y += $(LIBENA_BASE)/src/ena_pci_ecam.c
 
+# Driver-side BAR assignment over ECAM for UEFI boots that leave the
+# BARs unset. The step runs only in the ECAM enumeration path, and
+# only when the bound device has no BAR address. [Ticket e6cded59ef]
+LIBENA_SRCS-y += $(LIBENA_BASE)/src/ena_pci_bar.c
+
 # Phase 3 sources (device initialization and capability negotiation).
 LIBENA_SRCS-y += $(LIBENA_BASE)/src/ena_init.c
 

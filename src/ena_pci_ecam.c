@@ -26,6 +26,7 @@
 
 #include "ena.h"
 #include "ena_pci_ecam.h"
+#include "ena_pci_bar.h"
 
 /* Ports 0xCF8 and 0xCFC: the legacy config address and data pair. */
 #define ENA_PCI_CONFIG_ADDR 0xCF8u
@@ -488,6 +489,43 @@ const char *ena_pci_ecam_diag_snapshot(void)
 int ena_pci_config_path_is_ecam(void)
 {
 	return (s_nregions > 0);
+}
+
+/*
+ * Root bus for the bridge walk in src/ena_pci_bar.c. An
+ * absolute-mode fabric names bus 0 at offset 0, so the walk starts
+ * there. A spec-mode region starts at its own start_bus. With no
+ * region mapped the answer is 0 and no device reaches this path.
+ * [Ticket e6cded59ef]
+ */
+uint8_t ena_pci_ecam_root_bus(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < s_nregions; i++)
+		if (s_regions[i].abs_mode)
+			return 0;
+	return s_nregions ? s_regions[0].start_bus : 0;
+}
+
+/*
+ * Copy the physical span of every mapped ECAM window into out, as
+ * avoid ranges for the aperture search. These windows are live
+ * MMIO. [Ticket e6cded59ef]
+ */
+int ena_pci_ecam_window_spans(struct ena_mem_range *out, int max)
+{
+	int n = 0;
+	unsigned int i;
+
+	for (i = 0; i < s_nregions && n < max; i++) {
+		out[n].start = s_regions[i].base;
+		out[n].end = s_regions[i].base +
+			     (((uint64_t)s_regions[i].end_bus + 1u) << 20);
+		out[n].is_ram = 0;
+		n++;
+	}
+	return n;
 }
 
 uint32_t ena_pci_conf_read32(uint8_t bus, uint8_t dev, uint8_t func,

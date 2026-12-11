@@ -13,6 +13,22 @@
 /* Bounded poll budget for init commands (500ms at 100us per poll). */
 #define ENA_INIT_MAX_POLLS 5000
 
+#if defined(__Unikraft__)
+/* DIAGNOSTIC [Ticket da09e89ac1, 50409718fd]: copy of the last
+ * offload caps line for the probe-halt re-print. */
+static char s_offload_caps[128];
+
+const char *ena_offload_caps_snapshot(void)
+{
+	return s_offload_caps;
+}
+#else
+const char *ena_offload_caps_snapshot(void)
+{
+	return "";
+}
+#endif
+
 static size_t ena_copy_str(char *dst, size_t cap, const char *src)
 {
 	size_t len = strlen(src);
@@ -189,12 +205,25 @@ int ena_init_get_offload_caps(struct ena_adapter *adapter)
 	off = (const struct ena_admin_feature_offload_desc *)resp;
 	adapter->offload_tx_caps = ena_le32_to_cpu(off->tx);
 
-	ena_info("offload: tx_caps=0x%08x tso_ipv4=%u l3_csum_ipv4=%u "
-		 "l4_ipv4_csum_part=%u l4_ipv4_csum_full=%u",
-		 adapter->offload_tx_caps, (adapter->offload_tx_caps >> 5) & 1u,
-		 adapter->offload_tx_caps & 1u,
-		 (adapter->offload_tx_caps >> 1) & 1u,
-		 (adapter->offload_tx_caps >> 2) & 1u);
+	{
+		char line[128];
+
+		snprintf(line, sizeof(line),
+			 "offload: tx_caps=0x%08x tso_ipv4=%u l3_csum_ipv4=%u "
+			 "l4_ipv4_csum_part=%u l4_ipv4_csum_full=%u",
+			 adapter->offload_tx_caps,
+			 (adapter->offload_tx_caps >> 5) & 1u,
+			 adapter->offload_tx_caps & 1u,
+			 (adapter->offload_tx_caps >> 1) & 1u,
+			 (adapter->offload_tx_caps >> 2) & 1u);
+		ena_info("%s", line);
+#if defined(__Unikraft__)
+		/* DIAGNOSTIC [Ticket da09e89ac1, 50409718fd]: keep
+		 * the caps line for the probe-halt re-print. The host
+		 * console ring holds about 2.8 KB. */
+		snprintf(s_offload_caps, sizeof(s_offload_caps), "%s", line);
+#endif
+	}
 
 	return 0;
 }
