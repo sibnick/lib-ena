@@ -161,6 +161,73 @@ void ena_debug(const char *fmt, ...)
 #include <uk/paging.h>
 #endif
 
+/*
+ * Map a device MMIO range. One copy serves the BAR maps in
+ * src/ena_pci.c and the MSI-X table and PBA map in msix_find()
+ * below. With libukvmem the mapping lives at a fresh virtual
+ * address. With libukpaging it lives at the physical address,
+ * because that mode keeps only boot-info regions and explicit maps
+ * in the page tables. Without either, the platform boot map
+ * already covers the range. [Ticket 757eb23525]
+ */
+void *ena_plat_map_mmio(uint64_t phys_addr, uint64_t size, const char *name)
+{
+#if defined(CONFIG_LIBUKVMEM) && CONFIG_LIBUKVMEM
+	__vaddr_t vaddr = UK_PAGING_VADDR_ANY;
+	__paddr_t paddr_aligned = UK_PAGING_PAGE_ALIGN_DOWN(phys_addr);
+	__sz offset = phys_addr - paddr_aligned;
+	__sz len = UK_PAGING_PAGE_ALIGN_UP(size + offset);
+	int ret;
+
+	ret = uk_vma_map_dma(uk_vas_get_active(), &vaddr, len,
+			     UK_PAGING_PAGE_ATTR_PROT_RW, UK_VMA_MAP_POPULATE,
+			     name, paddr_aligned);
+	if (ret) {
+		ena_err("map: failed to map %s: paddr=0x%lx len=0x%lx (%d)",
+			name, (unsigned long)paddr_aligned, (unsigned long)len,
+			ret);
+		return NULL;
+	}
+	return (void *)(vaddr + offset);
+#elif defined(CONFIG_LIBUKPAGING) && CONFIG_LIBUKPAGING
+	__paddr_t paddr_aligned = UK_PAGING_PAGE_ALIGN_DOWN(phys_addr);
+	__sz offset = phys_addr - paddr_aligned;
+	__sz len = UK_PAGING_PAGE_ALIGN_UP(size + offset);
+	__vaddr_t vaddr = paddr_aligned;
+	struct uk_pagetable *pt = uk_paging_pt_get_active();
+	int ret;
+
+	ret = uk_paging_page_map(pt, vaddr, paddr_aligned,
+				 len >> UK_PAGING_PAGE_SHIFT,
+				 UK_PAGING_PAGE_ATTR_PROT_RW, 0);
+	if (ret && ret != -EEXIST) {
+		ena_err("map: failed to map %s: paddr=0x%lx len=0x%lx (%d)",
+			name, (unsigned long)paddr_aligned, (unsigned long)len,
+			ret);
+		return NULL;
+	}
+	return (void *)(vaddr + offset);
+#else
+	(void)size;
+	(void)name;
+	return (void *)(uintptr_t)phys_addr;
+#endif
+}
+
+void ena_plat_unmap_mmio(void *vaddr)
+{
+#if defined(CONFIG_LIBUKVMEM) && CONFIG_LIBUKVMEM
+	if (vaddr) {
+		struct uk_vas *vas = uk_vas_get_active();
+		const struct uk_vma *vma = uk_vma_find(vas, (__vaddr_t)vaddr);
+		if (vma)
+			uk_vma_unmap(vas, vma->start, vma->end - vma->start, 0);
+	}
+#else
+	(void)vaddr;
+#endif
+}
+
 /* PCI config space access (same method as the probe path in ena_pci.c).
  * The address and data port pair is guarded by the same lock, so a
  * config read or write is atomic against other cores.
@@ -304,6 +371,7 @@ struct ena_msix_loc {
 	uint32_t count;
 	void *table;
 	void *pba;
+	void *map; /* Mapping that covers table and pba */
 };
 
 static int msix_find(const struct pci_address *addr, struct ena_msix_loc *loc)
@@ -345,12 +413,6 @@ static int msix_find(const struct pci_address *addr, struct ena_msix_loc *loc)
 				 (unsigned)(pba_off & 0x7u),
 				 (unsigned)(pba_off & ~0x7u));
 
-			/*
-			 * The KVM and QEMU platforms map guest physical
-			 * addresses 1:1, the same assumption the BAR mapping
-			 * in ena_pci.c uses. The BAR value read from config
-			 * space is directly usable as a virtual address.
-			 */
 			/* BIR is bits 2:0; the table offset is bits 31:3. */
 			bar = table_off & 0x7u;
 			bar_reg = 0x10 + 4 * bar;
@@ -370,8 +432,37 @@ static int msix_find(const struct pci_address *addr, struct ena_msix_loc *loc)
 			if (bar_base == 0)
 				return -ENODEV;
 
-			loc->table = (void *)(bar_base + (table_off & ~0x7u));
-			loc->pba = (void *)(bar_base + (pba_off & ~0x7u));
+			/*
+			 * The table and the PBA are device MMIO inside one
+			 * BAR. Map the range that covers both before
+			 * touching them. A one-to-one map of the PCI window
+			 * is not guaranteed: an EFI stub build keeps only
+			 * boot-info regions and explicit maps in the page
+			 * tables, so an unmapped BAR faults on first
+			 * access. [Ticket 757eb23525]
+			 */
+			{
+				uint64_t taddr = bar_base + (table_off & ~0x7u);
+				uint64_t pbaddr = bar_base + (pba_off & ~0x7u);
+				/* The PBA holds one bit per vector. */
+				uint64_t pba_bytes =
+				    (((uint64_t)loc->count + 31u) / 32u) * 4u;
+				uint64_t lo = taddr < pbaddr ? taddr : pbaddr;
+				uint64_t thi =
+				    taddr + (uint64_t)loc->count * 16u;
+				uint64_t phi = pbaddr + pba_bytes;
+				uint64_t hi = thi > phi ? thi : phi;
+				void *m;
+
+				m = ena_plat_map_mmio(lo, hi - lo,
+						      "ena_msix_bar");
+				if (!m)
+					return -ENOMEM;
+
+				loc->map = m;
+				loc->table = (char *)m + (taddr - lo);
+				loc->pba = (char *)m + (pbaddr - lo);
+			}
 			return 0;
 		}
 
@@ -445,6 +536,8 @@ int ena_plat_msix_arm(const struct ena_msix_req *req)
 	ret = msix_find(req->pci_dev, &s_msix.loc);
 	if (ret) {
 		ena_warn("msix: capability lookup failed (%d)", ret);
+		ena_plat_unmap_mmio(s_msix.loc.map);
+		memset(&s_msix.loc, 0, sizeof(s_msix.loc));
 		return ret;
 	}
 
@@ -455,8 +548,11 @@ int ena_plat_msix_arm(const struct ena_msix_req *req)
 		nvec = (int)s_msix.loc.count;
 	if (nvec > ENA_PLAT_MSIX_MAX_VECTORS)
 		nvec = ENA_PLAT_MSIX_MAX_VECTORS;
-	if (nvec <= 0)
+	if (nvec <= 0) {
+		ena_plat_unmap_mmio(s_msix.loc.map);
+		s_msix.loc.map = NULL;
 		return -ENODEV;
+	}
 
 	s_msix.req = *req;
 	s_msix.req.nvec = (uint32_t)nvec;
@@ -527,6 +623,8 @@ err_free:
 		uk_intctlr_irq_unregister(s_msix.irqs[i], msix_tramp);
 		uk_intctlr_msix_free(s_msix.irqs[i]);
 	}
+	ena_plat_unmap_mmio(s_msix.loc.map);
+	s_msix.loc.map = NULL;
 	return ret;
 }
 
@@ -559,6 +657,8 @@ void ena_plat_msix_disarm(void)
 	}
 	s_msix.armed = 0;
 	s_msix.nvec = 0;
+	ena_plat_unmap_mmio(s_msix.loc.map);
+	s_msix.loc.map = NULL;
 	ena_info("msix: disarmed");
 }
 

@@ -61,13 +61,6 @@ uint64_t ena_pci_bar_size_from_mask(uint32_t mask_lo, uint32_t mask_hi,
 #include <uk/arch/util.h>
 #include <uk/bus/pci.h>
 #include <uk/netdev_driver.h>
-#if defined(CONFIG_LIBUKVMEM) && CONFIG_LIBUKVMEM
-#include <uk/vmem.h>
-#include <uk/vmem/vma_types.h>
-#endif
-#if defined(CONFIG_LIBUKPAGING) && CONFIG_LIBUKPAGING
-#include <uk/paging.h>
-#endif
 
 #include "ena_intr.h"
 
@@ -157,65 +150,20 @@ static inline uint64_t pci_read_bar_size(const struct pci_address *addr,
 	return ena_pci_bar_size_from_mask(mask_lo, mask_hi, bar64);
 }
 
+/*
+ * BAR mapping goes through the shared platform mapper. The same
+ * code maps the MSI-X table and PBA in src/ena_plat.c. [Ticket
+ * 757eb23525]
+ */
 static void *ena_pci_map_bar(uint64_t phys_addr, uint64_t size,
 			     const char *name)
 {
-#if defined(CONFIG_LIBUKVMEM) && CONFIG_LIBUKVMEM
-	__vaddr_t vaddr = UK_PAGING_VADDR_ANY;
-	__paddr_t paddr_aligned = UK_PAGING_PAGE_ALIGN_DOWN(phys_addr);
-	__sz offset = phys_addr - paddr_aligned;
-	__sz len = UK_PAGING_PAGE_ALIGN_UP(size + offset);
-	int ret;
-
-	ret = uk_vma_map_dma(uk_vas_get_active(), &vaddr, len,
-			     UK_PAGING_PAGE_ATTR_PROT_RW, UK_VMA_MAP_POPULATE,
-			     name, paddr_aligned);
-	if (ret) {
-		ena_err(
-		    "probe: failed to map BAR %s: paddr=0x%lx len=0x%lx (%d)",
-		    name, (unsigned long)paddr_aligned, (unsigned long)len,
-		    ret);
-		return NULL;
-	}
-	return (void *)(vaddr + offset);
-#elif defined(CONFIG_LIBUKPAGING) && CONFIG_LIBUKPAGING
-	__paddr_t paddr_aligned = UK_PAGING_PAGE_ALIGN_DOWN(phys_addr);
-	__sz offset = phys_addr - paddr_aligned;
-	__sz len = UK_PAGING_PAGE_ALIGN_UP(size + offset);
-	__vaddr_t vaddr = paddr_aligned;
-	struct uk_pagetable *pt = uk_paging_pt_get_active();
-	int ret;
-
-	ret = uk_paging_page_map(pt, vaddr, paddr_aligned,
-				 len >> UK_PAGING_PAGE_SHIFT,
-				 UK_PAGING_PAGE_ATTR_PROT_RW, 0);
-	if (ret && ret != -EEXIST) {
-		ena_err(
-		    "probe: failed to map BAR %s: paddr=0x%lx len=0x%lx (%d)",
-		    name, (unsigned long)paddr_aligned, (unsigned long)len,
-		    ret);
-		return NULL;
-	}
-	return (void *)(vaddr + offset);
-#else
-	(void)size;
-	(void)name;
-	return (void *)(uintptr_t)phys_addr;
-#endif
+	return ena_plat_map_mmio(phys_addr, size, name);
 }
 
 static void ena_pci_unmap_bar(void *vaddr)
 {
-#if defined(CONFIG_LIBUKVMEM) && CONFIG_LIBUKVMEM
-	if (vaddr) {
-		struct uk_vas *vas = uk_vas_get_active();
-		const struct uk_vma *vma = uk_vma_find(vas, (__vaddr_t)vaddr);
-		if (vma)
-			uk_vma_unmap(vas, vma->start, vma->end - vma->start, 0);
-	}
-#else
-	(void)vaddr;
-#endif
+	ena_plat_unmap_mmio(vaddr);
 }
 
 static const struct pci_device_id ena_pci_ids[] = {

@@ -120,3 +120,17 @@ config APPHTTPREPLYMC_NETLOG_SIZE
 	help
 	  Size in bytes of the in-memory log ring. Must be a power of two.
 	  The /__log endpoint returns the most recent bytes up to this size.
+
+config APPHTTPREPLYMC_PROBE_HALT
+	bool "DIAGNOSTIC: stop right after boot-time driver output"
+	depends on APPHTTPREPLYMC
+	default n
+	help
+	  Diagnostic variant. main() prints one halt marker and parks
+	  forever before the server starts. The ENA driver prints its
+	  probe-time lines, including the LLQ verdict, during bus probe,
+	  so those lines are already on the console when main() runs.
+	  The host console ring is small, and the worker flood pushes
+	  the LLQ line out of the ring tail before get-console-output
+	  polls it. Stopping main() keeps the LLQ line in the tail. Keep
+	  this off for any measured run. [Ticket da09e89ac1]
