@@ -475,6 +475,122 @@ static void test_ecam_scan(void)
  * base address -> scan of a mock ECAM window. The MCFG base points
  * straight at the mock window buffer.
  */
+/* Multi-entry MCFG: find_mcfg returns the segment-0 entry;
+ * find_mcfg_all copies every entry in table order. */
+static void test_mcfg_multi(void)
+{
+	struct ena_pci_ecam_info infos[4];
+	size_t root_len = 36u + 8u, mcfg_len = 44u + 32u;
+	size_t sz = 64u + root_len + mcfg_len + 8u;
+	size_t root_off = 64u, mcfg_off;
+	struct ena_acpi_mcfg_entry *me;
+	struct ena_acpi_rsdp *rsdp;
+	struct ena_acpi_sdt_hdr *root, *mcfg;
+	struct ena_pci_ecam_info one;
+	uint64_t e;
+	uint8_t *b;
+	int n;
+
+	printf("[TEST] Running test_mcfg_multi...\n");
+	b = (uint8_t *)calloc(1, sz);
+	assert(b);
+	mcfg_off = root_off + root_len;
+	while (((mcfg_off + 44u) % 8u) != 0)
+		mcfg_off++;
+	rsdp = (struct ena_acpi_rsdp *)b;
+	root = (struct ena_acpi_sdt_hdr *)(b + root_off);
+	mcfg = (struct ena_acpi_sdt_hdr *)(b + mcfg_off);
+
+	memcpy(rsdp->sig, "RSD PTR ", 8);
+	rsdp->revision = 2;
+	rsdp->tab_len = sizeof(*rsdp);
+	rsdp->xsdt_paddr = pa(root);
+	patch_sum(rsdp, 20, offsetof(struct ena_acpi_rsdp, checksum));
+	patch_sum(rsdp, sizeof(*rsdp),
+		  offsetof(struct ena_acpi_rsdp, xchecksum));
+
+	fill_sdt_hdr(root, "XSDT", (uint32_t)root_len);
+	e = pa(mcfg);
+	memcpy(b + root_off + 36u, &e, 8);
+	patch_sum(root, root_len, offsetof(struct ena_acpi_sdt_hdr, checksum));
+
+	fill_sdt_hdr(mcfg, "MCFG", (uint32_t)mcfg_len);
+	me = (struct ena_acpi_mcfg_entry *)(b + mcfg_off + 44u);
+	me[0].base_address = 0xA0000000ull;
+	me[0].segment = 1;
+	me[0].start_bus = 1;
+	me[0].end_bus = 10;
+	me[1].base_address = 0xB0000000ull;
+	me[1].segment = 0;
+	me[1].start_bus = 20;
+	me[1].end_bus = 30;
+	patch_sum(mcfg, mcfg_len, offsetof(struct ena_acpi_sdt_hdr, checksum));
+
+	memset(infos, 0, sizeof(infos));
+	n = ena_acpi_find_mcfg_all(rsdp, infos, 4);
+	assert(n == 2);
+	assert(infos[0].segment == 1 && infos[0].base == 0xA0000000ull);
+	assert(infos[1].segment == 0 && infos[1].base == 0xB0000000ull);
+	assert(infos[1].start_bus == 20 && infos[1].end_bus == 30);
+
+	memset(&one, 0, sizeof(one));
+	assert(ena_acpi_find_mcfg(rsdp, &one) == 0);
+	assert(one.segment == 0 && one.base == 0xB0000000ull);
+	assert(one.start_bus == 20 && one.end_bus == 30);
+
+	/* max below the entry count: count reports all, storage stays
+	 * inside the caller's bound. */
+	n = ena_acpi_find_mcfg_all(rsdp, infos, 1);
+	assert(n == 2);
+	assert(infos[0].segment == 1);
+
+	free(b);
+	printf("[PASS] test_mcfg_multi passed\n");
+}
+
+/* The dump lists every present function and fills the class fields;
+ * the scan still keeps ENA matches only. */
+static void test_ecam_dump(void)
+{
+	uint8_t *win = (uint8_t *)malloc(2 * MOCK_BUS_SIZE);
+	struct ena_pci_scan_hit devs[8];
+	int n;
+
+	printf("[TEST] Running test_ecam_dump...\n");
+	assert(win);
+	memset(win, 0xFF, 2 * MOCK_BUS_SIZE);
+
+	/* Bus 0: ENA at dev 5 (class 02), storage at dev 9 (class
+	 * 01), multi-function dev 10 with a bridge on fn 0 (class
+	 * 06) and an ENA LLQ PF on fn 3 (class 02). */
+	mock_win_plant(win, 0, 5, 0, MK_IDS(0x1D0F, 0xEC20), 0);
+	ena_pci_ecam_write32(win, 0, 5, 0, 0x08, 0x02000000u);
+	mock_win_plant(win, 0, 9, 0, MK_IDS(0x8086, 0x7000), 0);
+	ena_pci_ecam_write32(win, 0, 9, 0, 0x08, 0x01800000u);
+	mock_win_plant(win, 0, 10, 0, MK_IDS(0x8086, 0x2918), 1);
+	ena_pci_ecam_write32(win, 0, 10, 0, 0x08, 0x06040000u);
+	mock_win_plant(win, 0, 10, 3, MK_IDS(0x1D0F, 0xEC21), 0);
+	ena_pci_ecam_write32(win, 0, 10, 3, 0x08, 0x02000000u);
+
+	n = ena_pci_ecam_dump(win, 0, 1, devs, 8);
+	assert(n == 4);
+	assert(devs[0].dev == 5 && devs[0].vendor_id == 0x1D0F);
+	assert(devs[0].class_hi == 0x02 && devs[0].subclass == 0x00);
+	assert(devs[1].dev == 9 && devs[1].class_hi == 0x01);
+	assert(devs[2].dev == 10 && devs[2].func == 0);
+	assert(devs[2].class_hi == 0x06 && devs[2].subclass == 0x04);
+	assert(devs[3].dev == 10 && devs[3].func == 3);
+	assert(devs[3].vendor_id == 0x1D0F && devs[3].device_id == 0xEC21);
+
+	/* The scan path still keeps only the ENA matches. */
+	n = ena_pci_ecam_scan(win, 0, 1, devs, 8);
+	assert(n == 2);
+	assert(devs[0].dev == 5 && devs[1].dev == 10 && devs[1].func == 3);
+
+	free(win);
+	printf("[PASS] test_ecam_dump passed\n");
+}
+
 static void test_full_discovery_chain(void)
 {
 	uint8_t *win = (uint8_t *)malloc(MOCK_BUS_SIZE);
@@ -520,7 +636,9 @@ int main(void)
 	test_width_access();
 	test_efi_rsdp_discovery();
 	test_find_mcfg();
+	test_mcfg_multi();
 	test_ecam_scan();
+	test_ecam_dump();
 	test_full_discovery_chain();
 	printf("=== All ECAM tests passed ===\n");
 	return 0;

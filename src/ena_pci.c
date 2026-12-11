@@ -429,17 +429,17 @@ int ena_pci_devices_bound(void)
 	return 0;
 }
 
-void ena_pci_ecam_enumerate_from(volatile void *win, uint8_t start_bus,
-				 uint8_t end_bus)
+int ena_pci_ecam_enumerate_from(volatile void *win, uint8_t start_bus,
+				uint8_t end_bus)
 {
 	struct ena_pci_scan_hit hits[ENA_PCI_MAX_DEVS];
-	int n, i;
+	int n, i, added = 0;
 
 	n = ena_pci_ecam_scan(win, start_bus, end_bus, hits, ENA_PCI_MAX_DEVS);
 	if (n == 0) {
 		ena_warn("pci: ecam scan found no ENA device (bus %u-%u)",
 			 (unsigned)start_bus, (unsigned)end_bus);
-		return;
+		return 0;
 	}
 	ena_info("pci: ecam scan found %d ENA device(s)", n);
 
@@ -488,8 +488,11 @@ void ena_pci_ecam_enumerate_from(volatile void *win, uint8_t start_bus,
 				(unsigned)hits[i].bus, (unsigned)hits[i].dev,
 				(unsigned)hits[i].func);
 			uk_free(uk_alloc_get_default(), pdev);
+		} else {
+			added++;
 		}
 	}
+	return added;
 }
 
 PCI_REGISTER_DRIVER(&ena_pci_drv);

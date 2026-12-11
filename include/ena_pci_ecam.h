@@ -76,6 +76,8 @@ struct ena_pci_scan_hit {
 	uint8_t func;
 	uint16_t vendor_id;
 	uint16_t device_id;
+	uint8_t class_hi; /* config 0x08 byte 3: base class */
+	uint8_t subclass; /* config 0x08 byte 2 */
 };
 
 /*
@@ -127,10 +129,21 @@ const void *ena_efi_find_rsdp(const struct ena_efi_sys_tbl *st);
  * Walk RSDP to XSDT or RSDT and find the MCFG table. Validate the
  * RSDP, root table, and MCFG checksums. Return 0 and fill out on
  * success, -EINVAL on a bad signature or checksum, -ENOENT when no
- * MCFG table is present.
+ * MCFG table is present. A segment-0 entry wins when the table holds
+ * more than one region.
  */
 int ena_acpi_find_mcfg(const struct ena_acpi_rsdp *rsdp,
 		       struct ena_pci_ecam_info *out);
+
+/*
+ * Same walk, but copy every valid region entry of the MCFG table
+ * into outs, up to max. Return the number copied (may be less than
+ * the table holds), or -EINVAL / -ENOENT as above. Multi-root-complex
+ * machines list several entries, and the ENA may sit outside the
+ * first one. [Ticket f0ce614b47]
+ */
+int ena_acpi_find_mcfg_all(const struct ena_acpi_rsdp *rsdp,
+			   struct ena_pci_ecam_info *outs, int max);
 
 /* ECAM byte offset of one register: bus<<20 | dev<<15 | func<<12 | reg. */
 uint64_t ena_pci_ecam_reg_offset(uint8_t bus, uint8_t dev, uint8_t func,
@@ -156,13 +169,24 @@ void ena_pci_ecam_write32(volatile void *win, uint8_t bus, uint8_t dev,
 
 /*
  * Scan buses start_bus..end_bus of an ECAM window for ENA devices.
- * Fill up to max_hits entries into hits. Return the number found,
- * which can exceed max_hits. The window must cover every scanned
- * bus: byte (bus<<20) inside it for each bus in the range.
+ * Window offset 0 names bus start_bus, so each access uses the bus
+ * relative to the window start. Fill up to max_hits entries into
+ * hits and record absolute bus numbers there. Return the number
+ * found, which can exceed max_hits. The window must cover
+ * (end_bus - start_bus + 1) bus regions.
  */
 int ena_pci_ecam_scan(const volatile void *win, uint8_t start_bus,
 		      uint8_t end_bus, struct ena_pci_scan_hit *hits,
 		      int max_hits);
+
+/*
+ * Same walk over window offsets start_bus..end_bus, but collect every
+ * present function, not only ENA matches. The fleet probe uses it as
+ * evidence: it shows what the ECAM window really returns.
+ */
+int ena_pci_ecam_dump(const volatile void *win, uint8_t start_bus,
+		      uint8_t end_bus, struct ena_pci_scan_hit *devs,
+		      int max_devs);
 
 /* ---- Unikraft glue ---- */
 
@@ -186,5 +210,13 @@ const char *ena_pci_config_path_snapshot(void);
 
 /* True when config accesses currently go through ECAM. */
 int ena_pci_config_path_is_ecam(void);
+
+/*
+ * One-line ECAM evidence snapshot for the probe-halt re-print: raw
+ * config dwords read at window offsets 0 and 1 MiB, plus the first
+ * devices the dump found, as "bb:dd.f vvvv:dddd cc" items. Empty
+ * string when ECAM is off or unmapped. [Ticket f0ce614b47]
+ */
+const char *ena_pci_ecam_diag_snapshot(void);
 
 #endif /* LIBENA_ENA_PCI_ECAM_H */
