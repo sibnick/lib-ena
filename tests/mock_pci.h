@@ -87,6 +87,10 @@ struct mock_ena_hw {
 	uint32_t dev_virt_addr_width;
 	uint8_t dev_mac[6];
 	uint32_t dev_max_mtu;
+	/* TX bits of the stateless offload descriptor the mock answers.
+	 * Default advertises L3 csum, partial L4 csum and TSO IPv4.
+	 * [Ticket b18e3ff663] */
+	uint32_t dev_offload_tx_caps;
 	uint32_t dev_max_sq_num;
 	uint32_t dev_max_sq_depth;
 	uint32_t dev_max_cq_num;

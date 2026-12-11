@@ -22,6 +22,7 @@ enum ena_admin_aq_feature_id {
 	ENA_ADMIN_MAX_QUEUES_NUM = 2,
 	ENA_ADMIN_LLQ = 4,
 	ENA_ADMIN_RSS_HASH_FUNCTION = 10,
+	ENA_ADMIN_STATELESS_OFFLOAD_CONFIG = 11,
 	ENA_ADMIN_RSS_INDIRECTION_TABLE_CONFIG = 12,
 	ENA_ADMIN_MTU = 14,
 	ENA_ADMIN_RSS_HASH_INPUT = 18,
@@ -110,6 +111,20 @@ struct ena_admin_queue_feature_desc {
 	uint16_t max_packet_rx_descs;
 };
 
+/* GET_FEATURE response for ENA_ADMIN_STATELESS_OFFLOAD_CONFIG.
+ * (reference/ena_admin_defs.h, struct ena_admin_feature_offload_desc.)
+ * Bit 5 of tx is tso_ipv4. [Ticket b18e3ff663] */
+struct ena_admin_feature_offload_desc {
+	uint32_t tx;
+	uint32_t rx_supported;
+	uint32_t rx_enabled;
+};
+
+/* TX offload bits (struct ena_admin_feature_offload_desc.tx). */
+#define ENA_ADMIN_OFFLOAD_TX_L3_CSUM_IPV4 (1u << 0)
+#define ENA_ADMIN_OFFLOAD_TX_L4_IPV4_CSUM_PART (1u << 1)
+#define ENA_ADMIN_OFFLOAD_TX_TSO_IPV4 (1u << 5)
+
 /* SET_FEATURE payload for ENA_ADMIN_MTU. */
 struct ena_admin_set_feature_mtu_desc {
 	uint32_t mtu;
@@ -191,6 +206,14 @@ int ena_init_get_device_attributes(struct ena_adapter *adapter);
  * @return 0 on success, or a negative errno value on error.
  */
 int ena_init_get_queue_limits(struct ena_adapter *adapter);
+
+/**
+ * Query the stateless offload descriptor (TX checksum and TSO bits).
+ *
+ * @param adapter Pointer to the master ENA adapter structure.
+ * @return 0 on success, or a negative errno value on error.
+ */
+int ena_init_get_offload_caps(struct ena_adapter *adapter);
 
 /**
  * Send operating system and driver version information to the device.

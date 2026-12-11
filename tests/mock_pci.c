@@ -84,6 +84,8 @@ void mock_ena_hw_init(struct mock_ena_hw *hw)
 	hw->dev_mac[4] = 0x34;
 	hw->dev_mac[5] = 0x56;
 	hw->dev_max_mtu = 1500;
+	/* L3 csum + partial L4 csum + TSO IPv4 (bits 0,1,5). */
+	hw->dev_offload_tx_caps = 0x23u;
 	hw->dev_max_sq_num = 16;
 	hw->dev_max_sq_depth = 1024;
 	hw->dev_max_cq_num = 16;
@@ -394,6 +396,20 @@ static void mock_dispatch_feature(struct mock_ena_hw *hw,
 					attr->reserved7[1] = 0;
 					attr->max_mtu = hw->dev_max_mtu;
 					hw->attrs_read = 1;
+					filled = 1;
+					break;
+				}
+				case ENA_ADMIN_STATELESS_OFFLOAD_CONFIG: {
+					struct ena_admin_feature_offload_desc
+					    *off;
+
+					off = (struct
+					       ena_admin_feature_offload_desc *)
+						  comp->response_specific_data;
+					memset(off, 0, sizeof(*off));
+					off->tx = hw->dev_offload_tx_caps;
+					off->rx_supported = 0x03u;
+					off->rx_enabled = 0x03u;
 					filled = 1;
 					break;
 				}

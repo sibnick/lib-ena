@@ -544,6 +544,7 @@ static struct uk_netdev *mc_ena_netdev(void)
 }
 
 #if CONFIG_APPHTTPREPLYMC_TSO_PROBE
+#include <ena_netdev.h>
 /*
  * TSO probe (diagnostic variant). lwIP never emits GSO netbufs: the
  * port copies every pbuf into a fresh netbuf before transmit, so stack
@@ -565,9 +566,8 @@ static struct uk_netdev *mc_ena_netdev(void)
 #define MC_TSO_HDR 54
 #define MC_TSO_PAYLOAD (MC_TSO_MSS * MC_TSO_SEGMENTS)
 #define MC_TSO_FRAME (MC_TSO_HDR + MC_TSO_PAYLOAD)
-/* Full IPv4 total length of the GSO frame. The device rewrites it
- * per segment. It must not reach the checksum seed. [Ticket
- * ac1f94c400] */
+/* Full IPv4 total length of the GSO frame. The device rewrites
+ * it per segment. [Ticket ac1f94c400] */
 #define MC_TSO_TCP_LEN (20 + MC_TSO_PAYLOAD)
 #define MC_TSO_IP_LEN (20 + MC_TSO_TCP_LEN)
 #define MC_TSO_INTERVAL_NS ukarch_time_msec_to_nsec(250)
@@ -609,6 +609,37 @@ static uint16_t mc_tso_csum_finish(uint32_t sum)
 	return (uint16_t)~sum;
 }
 
+/* Read the device-side counters that the GET_STATS admin command
+ * maintains. The delta across the probe burst shows what the device
+ * put on the wire: 24 whole frames, 72 cut segments, or nothing.
+ * [Ticket b18e3ff663] */
+static void mc_tso_dev_stats(struct uk_netdev *dev, unsigned int core,
+			     const char *phase)
+{
+	uint64_t rx_drops = 0, tx_drops = 0, rx_pkts = 0, tx_pkts = 0;
+	uint64_t eni[5] = {0, 0, 0, 0, 0};
+	int eni_valid = 0;
+	int ret;
+
+	ret = ena_netdev_dev_stats(dev, &rx_drops, &tx_drops, &rx_pkts,
+				   &tx_pkts, eni, &eni_valid);
+	if (ret != 0) {
+		printf("httpreply-mc: tso-probe c%u: device stats %s:"
+		       " read failed ret=%d\n",
+		       core, phase, ret);
+		return;
+	}
+	printf("httpreply-mc: tso-probe c%u: device stats %s: tx_pkts=%llu"
+	       " tx_drops=%llu rx_pkts=%llu rx_drops=%llu",
+	       core, phase, (unsigned long long)tx_pkts,
+	       (unsigned long long)tx_drops, (unsigned long long)rx_pkts,
+	       (unsigned long long)rx_drops);
+	if (eni_valid)
+		printf(" eni_bwout=%llu eni_pps=%llu",
+		       (unsigned long long)eni[1], (unsigned long long)eni[2]);
+	printf("\n");
+}
+
 static int mc_tso_probe_send(struct uk_netdev *dev, uint16_t queue_id,
 			     const ip4_addr_t *dst, const struct eth_addr *dmac,
 			     unsigned int n)
@@ -616,7 +647,6 @@ static int mc_tso_probe_send(struct uk_netdev *dev, uint16_t queue_id,
 	const struct uk_hwaddr *smac;
 	struct uk_netbuf *nb;
 	uint8_t *f;
-	uint32_t sum;
 	int ret;
 
 	smac = uk_netdev_hwaddr_get(dev);
@@ -662,19 +692,16 @@ static int mc_tso_probe_send(struct uk_netdev *dev, uint16_t queue_id,
 	mc_tso_put16(f + 48, 65535);
 
 	/* Payload: a fixed pattern. The device computes one TCP
-	 * checksum per segment from the partial sum below. */
+	 * checksum per segment. */
 	memset(f + MC_TSO_HDR, 0xA5, MC_TSO_PAYLOAD);
 
-	/* Pseudo-header partial sum in the checksum field, without
-	 * the TCP length. With l4_csum_partial and TSO the spec
-	 * forbids the length in the seed: the device adds each
-	 * segment's own header, payload and length, then complements
-	 * once per segment. [Ticket ac1f94c400] */
-	sum = mc_tso_csum_add(f + 26, 8, 0);
-	sum += 6;
-	while (sum >> 16)
-		sum = (sum & 0xFFFFu) + (sum >> 16);
-	mc_tso_put16(f + 50, (uint16_t)sum);
+	/* TCP checksum field stays zero. TSO turns the checksum
+	 * engines on with l4_csum_partial clear, so the device
+	 * computes one full L4 checksum per segment and overwrites
+	 * this field. An earlier probe wrote a pseudo-header seed
+	 * here for partial mode. That mode made the fabric drop
+	 * every cut segment. [Ticket b18e3ff663] */
+	mc_tso_put16(f + 50, 0);
 
 	nb->len = MC_TSO_FRAME;
 	nb->flags = UK_NETBUF_F_GSO_TCPV4 | UK_NETBUF_F_PARTIAL_CSUM;
@@ -699,6 +726,7 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 	static bool stop[MC_MAX_WORKERS];
 	static bool pending[MC_MAX_WORKERS];
 	static bool gate_open[MC_MAX_WORKERS];
+	static bool baseline[MC_MAX_WORKERS];
 	static ip4_addr_t dst[MC_MAX_WORKERS];
 	const struct eth_addr *mac = NULL;
 	struct uk_netdev *dev;
@@ -728,6 +756,19 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 	}
 
 	if (!pending[core]) {
+#if CONFIG_APPHTTPREPLYMC_TSO_PROBE_SELF
+		/* Hairpin mode: send to the instance own IP. The fabric
+		 * loops the frames back, so a capture on any peer shows
+		 * exactly what the device put on the wire. No ARP is
+		 * needed: the destination MAC is the NIC own MAC.
+		 * [Ticket b18e3ff663] */
+		dst[core] = *netif_ip4_addr(netif_default);
+		printf("httpreply-mc: tso-probe c%u: self hairpin target,"
+		       " %d frames, %u B\n",
+		       core, CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES,
+		       (unsigned int)MC_TSO_FRAME);
+		pending[core] = true;
+#else
 		if (ip4addr_aton(CONFIG_APPHTTPREPLYMC_TSO_PROBE_TARGET_IP,
 				 &dst[core]) == 0) {
 			printf("httpreply-mc: tso-probe c%u: bad target ip"
@@ -742,6 +783,7 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 		       core, CONFIG_APPHTTPREPLYMC_TSO_PROBE_TARGET_IP,
 		       CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES,
 		       (unsigned int)MC_TSO_FRAME);
+#endif
 	}
 	/* Budget the tick before the lookup. A tick that waits for ARP
 	 * consumes its interval, so the loop cannot spam ARP. */
@@ -751,7 +793,26 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 	if (!dev || !netif_default)
 		return;
 
+	/* Baseline device counters before the first frame. [Ticket
+	 * b18e3ff663] */
+	if (sent[core] == 0 && !baseline[core]) {
+		baseline[core] = true;
+		mc_tso_dev_stats(dev, core, "baseline");
+	}
+
 	cs = lwip_get_core_state();
+#if CONFIG_APPHTTPREPLYMC_TSO_PROBE_SELF
+	{
+		/* Hairpin mode: destination MAC is the NIC own MAC. */
+		static struct eth_addr self_mac;
+		const struct uk_hwaddr *own = uk_netdev_hwaddr_get(dev);
+
+		if (own) {
+			memcpy(self_mac.addr, own->addr_bytes, 6);
+			mac = &self_mac;
+		}
+	}
+#else
 	for (i = 0; i < ARP_TABLE_SIZE; i++) {
 		struct etharp_entry *e = &cs->arp_table[i];
 
@@ -761,6 +822,7 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 			break;
 		}
 	}
+#endif
 	if (!mac) {
 		err_t ae = etharp_request(netif_default, &dst[core]);
 
@@ -776,17 +838,20 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 	if (ret >= 0) {
 		sent[core]++;
 		if (sent[core] >=
-		    (unsigned int)CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES)
+		    (unsigned int)CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES) {
 			printf("httpreply-mc: tso-probe c%u: sent %u GSO"
 			       " frames, MSS %u, %u segments\n",
 			       core, sent[core], (unsigned int)MC_TSO_MSS,
 			       (unsigned int)(sent[core] * MC_TSO_SEGMENTS));
-		else if ((sent[core] % MC_TSO_PROBE_PROGRESS_EVERY) == 0)
+			mc_tso_dev_stats(dev, core, "done");
+		} else if ((sent[core] % MC_TSO_PROBE_PROGRESS_EVERY) == 0) {
 			printf("httpreply-mc: tso-probe c%u: progress %u/%u"
 			       " frames\n",
 			       core, sent[core],
 			       (unsigned int)
 				   CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES);
+			mc_tso_dev_stats(dev, core, "progress");
+		}
 	} else {
 		printf(
 		    "httpreply-mc: tso-probe c%u: send failed ret=%d at frame"

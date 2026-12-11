@@ -40,6 +40,35 @@ off, so the device sends all RX to queue 0, the gate lands on core 0,
 and the probe sends from queue 0 like run 8. The client now also
 copies the guest netlog (GET /__log) into netlog.txt, and the script
 polls the console until the probe completion line shows.
+
+Defect b18e3ff663 runs. Fix run 1 (branch bugfix/b18e3ff663-tso-wire,
+check-ins f0b17e3c99 and ee9b76c7e0, target 172.31.16.157): the driver
+keeps l4_csum_partial clear on TSO frames, like upstream ena_tx_csum.
+The console shows 24 frames sent from queue 0. The capture again held
+zero 1354 B segments. FAIL. Run 2 adds device-side counter sampling
+(GET_STATS tx_pkts and tx_drops) at the baseline, each progress line,
+and after the last frame. The deltas show what the device put on the
+wire: 24 whole frames, 72 cut segments, or nothing. Run 2 result: the
+device counted one tx_pkt per GSO frame, tx_drops stayed zero, and the
+capture again held zero segments. The device accepts each meta+data
+pair and emits ONE packet per pair: it does not segment. Run 3 uses
+configs/tso-probe-self-q0.config. The kernel now reads the stateless
+offload descriptor at init and prints tx_caps, so the console shows
+whether the device advertises tso_ipv4 at all. The same build sends
+the burst to the instance own IP (hairpin), so the client capture also
+sees the frames the fabric loops back, whether or not the device cuts
+them. Run 3 result, and the root cause: the console shows
+"offload: tx_caps=0x00000003 tso_ipv4=0". The device reports no TSO
+to this driver. It advertises L3 IPv4 checksum and partial L4
+checksum only. It completes the meta+data pair, counts one tx_pkt,
+and sends the whole frame: correct behavior for a device that
+reports no TSO. The driver never read this descriptor, advertised
+TSO4 unconditionally, and sent TSO requests the device did not
+serve. Follow-up for a future run: Linux reports os_type LINUX plus
+driver_supported_features in SET_HOST_INFO. This driver reports
+os_type DPDK with no feature bits. The device may size its reported
+offload words by driver identity. Report Linux-style host info and
+read tx_caps again before concluding the hardware lacks TSO.
 """
 
 import json
@@ -370,7 +399,7 @@ def main():
             console = fetch_console(
                 target_id, SAMPLE_DIR / f"tso_probe_console_{DATE_STR}.txt"
             )
-            if "GSO frames" in console or "send failed" in console:
+            if "device stats done" in console or "send failed" in console:
                 break
             print(
                 f"[INFO] Probe end not in console yet "

@@ -77,6 +77,19 @@ config APPHTTPREPLYMC_TSO_PROBE_TARGET_IP
 	  probe frames. The probe resolves the client MAC through the
 	  core ARP table. [Ticket ac1f94c400]
 
+config APPHTTPREPLYMC_TSO_PROBE_SELF
+	bool "Send TSO probe frames to the instance own IP"
+	depends on APPHTTPREPLYMC_TSO_PROBE
+	default n
+	help
+	  Hairpin variant. The probe sends to the instance own private
+	  IP with the NIC own MAC as destination. The fabric loops the
+	  frames back, so a tcpdump on any peer in the subnet, and the
+	  hairpin return path, show what the device put on the wire for
+	  every GSO frame. This separates a device that does not segment
+	  from a fabric that drops the cut segments. Keep this off for
+	  the plain client-capture runs. [Ticket b18e3ff663]
+
 config APPHTTPREPLYMC_TSO_PROBE_FRAMES
 	int "Number of TSO probe frames to send"
 	depends on APPHTTPREPLYMC_TSO_PROBE

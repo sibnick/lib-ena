@@ -81,13 +81,15 @@ static void *mock_rx_alloc_fail_cb(void *arg, uint64_t *phys_out,
 	return NULL;
 }
 
-static int setup_test_adapter(struct mock_ena_hw *hw,
-			      struct ena_adapter *adapter, uint16_t mtu,
-			      uint32_t max_mtu)
+static int setup_test_adapter_caps(struct mock_ena_hw *hw,
+				   struct ena_adapter *adapter, uint16_t mtu,
+				   uint32_t max_mtu, uint32_t tx_caps)
 {
 	mock_ena_hw_init(hw);
 	if (max_mtu > 0)
 		hw->dev_max_mtu = max_mtu;
+	if (tx_caps != 0)
+		hw->dev_offload_tx_caps = tx_caps;
 	ena_admin_set_db_hook(mock_ena_hw_aq_doorbell_hook, hw);
 
 	int ret = ena_device_init_scaffold(adapter, hw->bar0, sizeof(hw->bar0));
@@ -107,6 +109,13 @@ static int setup_test_adapter(struct mock_ena_hw *hw,
 	adapter->tx_rings =
 	    test_calloc(adapter->max_tx_queues, sizeof(struct ena_ring *));
 	return 0;
+}
+
+static int setup_test_adapter(struct mock_ena_hw *hw,
+			      struct ena_adapter *adapter, uint16_t mtu,
+			      uint32_t max_mtu)
+{
+	return setup_test_adapter_caps(hw, adapter, mtu, max_mtu, 0);
 }
 
 static void teardown_test_adapter(struct ena_adapter *adapter)
@@ -149,9 +158,65 @@ static void test_validation_t3_nano_profile(void)
 	assert(info.max_tx_queues >= 1);
 	assert(info.features & UK_NETDEV_F_PARTIAL_CSUM);
 	assert(info.features & UK_NETDEV_F_LRO);
-	/* TSO4 stays withdrawn: no cut segment reaches the
-	 * wire. [Ticket b18e3ff663] */
+	/* The mock device advertises tso_ipv4 in its offload
+	 * descriptor, so the driver advertises TSO4.
+	 * [Ticket b18e3ff663] */
+	assert(info.features & UK_NETDEV_F_TSO4);
+
+	teardown_test_adapter(&g_adapter);
+	ena_netdev_free(netdev);
+}
+
+/* 1a. A device without tso_ipv4 must turn TSO4 off, and the TX path
+ * must refuse a GSO frame before it writes a descriptor. The c6i
+ * device answers tx_caps 0x00000003. [Ticket b18e3ff663] */
+static void test_validation_gso_device_without_tso(void)
+{
+	struct uk_netdev *netdev;
+	struct uk_netdev_conf conf;
+	struct uk_netdev_info info;
+	struct uk_netbuf nb;
+	struct ena_ring *ring;
+	uint8_t frame[54 + 2896];
+
+	assert(setup_test_adapter_caps(&g_hw, &g_adapter, 1500, 1500, 0x03u) ==
+	       0);
+	assert(g_adapter.offload_tx_caps == 0x03u);
+
+	netdev = ena_netdev_alloc(&g_adapter);
+	assert(netdev != NULL);
+	assert(netdev->ops->info_get(netdev, &info) == 0);
+	assert(info.features & UK_NETDEV_F_PARTIAL_CSUM);
 	assert(!(info.features & UK_NETDEV_F_TSO4));
+
+	memset(&conf, 0, sizeof(conf));
+	conf.nb_rx_queues = 1;
+	conf.nb_tx_queues = 1;
+	assert(netdev->ops->configure(netdev, &conf) == 0);
+	assert(netdev->ops->rxq_configure(netdev, 0, 32, NULL) == 0);
+	assert(netdev->ops->txq_configure(netdev, 0, 32, NULL) == 0);
+	assert(netdev->ops->dev_start(netdev) == 0);
+	ring = g_adapter.tx_rings[0];
+
+	memset(frame, 0, sizeof(frame));
+	frame[12] = 0x08;
+	frame[13] = 0x00;      /* ethertype IPv4 */
+	frame[14] = 0x45;      /* IPv4, IHL = 5 words */
+	frame[14 + 9] = 6;     /* next protocol TCP */
+	frame[34 + 12] = 0x50; /* TCP data offset = 5 words */
+
+	memset(&nb, 0, sizeof(nb));
+	nb.flags = UK_NETBUF_F_GSO_TCPV4 | UK_NETBUF_F_PARTIAL_CSUM;
+	nb.data = frame;
+	nb.len = sizeof(frame);
+	nb.phys_addr = 0x1000000;
+	nb.gso_size = 1448;
+	nb.header_len = 54;
+
+	/* The TX path drops the frame: no metadata descriptor, no
+	 * oversized frame on the ring. */
+	assert(netdev->ops->txq_xmit(netdev, 0, &nb) < 0);
+	assert(ring->sq_tail == 0);
 
 	teardown_test_adapter(&g_adapter);
 	ena_netdev_free(netdev);
@@ -252,7 +317,11 @@ static void test_validation_gso_tso_meta_desc(void)
 	assert(desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_TSO_EN_MASK);
 	assert((desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_L3_CSUM_EN_MASK) &&
 	       (desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_L4_CSUM_EN_MASK));
-	assert(desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_L4_CSUM_PARTIAL_MASK);
+	/* TSO frames keep l4_csum_partial clear, like upstream
+	 * ena_tx_csum. The device rebuilds one L4 pseudo-header per
+	 * segment. Partial mode made the fabric drop every cut
+	 * segment. [Ticket b18e3ff663] */
+	assert(!(desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_L4_CSUM_PARTIAL_MASK));
 	assert(((desc[1].buff_addr_hi_hdr_sz &
 		 ENA_ETH_IO_TX_DESC_HEADER_LENGTH_MASK) >>
 		ENA_ETH_IO_TX_DESC_HEADER_LENGTH_SHIFT) == 54);
@@ -278,6 +347,129 @@ static void test_validation_gso_tso_meta_desc(void)
 	assert(cleaned == 1);
 	assert(ring->sq_descs_inflight == 0);
 	assert(ena_tx_free_space(ring) == 32);
+
+	teardown_test_adapter(&g_adapter);
+	ena_netdev_free(netdev);
+}
+
+/* Byte-for-byte audit of the TSO descriptor pair against the upstream
+ * Linux ena driver. The expected words restate, field by field, what
+ * ena_com_create_meta() and ena_com_prepare_tx() build for one host-
+ * placement GSO TCPv4 buffer, with the flag policy of ena_tx_csum()
+ * (drivers/net/ethernet/amazon/ena/ena_eth_com.c, ena_netdev.c). The
+ * probe-frame geometry matches samples/httpreply-mc: MSS 1300, three
+ * segments, 54 B headers. The comparison records every word mismatch
+ * in one pass before it asserts. [Ticket b18e3ff663] */
+static void test_validation_gso_bytes_match_upstream(void)
+{
+	struct uk_netdev *netdev;
+	struct uk_netdev_conf conf;
+	struct uk_netbuf nb;
+	struct ena_ring *ring;
+	const uint32_t *pair;
+	uint32_t exp_meta[4];
+	uint32_t exp_data[4];
+	uint8_t frame[54 + 3 * 1300];
+	uint32_t mismatch = 0;
+	int w;
+
+	assert(setup_test_adapter(&g_hw, &g_adapter, 1500, 1500) == 0);
+	netdev = ena_netdev_alloc(&g_adapter);
+	assert(netdev != NULL);
+
+	memset(&conf, 0, sizeof(conf));
+	conf.nb_rx_queues = 1;
+	conf.nb_tx_queues = 1;
+	assert(netdev->ops->configure(netdev, &conf) == 0);
+	assert(netdev->ops->rxq_configure(netdev, 0, 32, NULL) == 0);
+	assert(netdev->ops->txq_configure(netdev, 0, 32, NULL) == 0);
+	assert(netdev->ops->dev_start(netdev) == 0);
+
+	ring = g_adapter.tx_rings[0];
+
+	/* Ethernet + IPv4 (IHL 5, DF clear) + TCP (doff 5, ACK|PSH)
+	 * + 3 x 1300 B payload, like the EC2 probe frame. */
+	memset(frame, 0xA5, sizeof(frame));
+	frame[12] = 0x08;
+	frame[13] = 0x00;
+	frame[14] = 0x45;
+	frame[14 + 9] = 6;
+	frame[34 + 12] = 0x50;
+	frame[34 + 13] = 0x18;
+
+	memset(&nb, 0, sizeof(nb));
+	nb.flags = UK_NETBUF_F_GSO_TCPV4 | UK_NETBUF_F_PARTIAL_CSUM;
+	nb.data = frame;
+	nb.len = sizeof(frame);
+	nb.phys_addr = 0x1000000;
+	nb.gso_size = 1300;
+	nb.header_len = 54;
+
+	assert(netdev->ops->txq_xmit(netdev, 0, &nb) == 0);
+	assert(ring->sq_tail == 2);
+
+	/* Metadata descriptor, transcribed from ena_com_create_meta():
+	 * word 0 carries the markers, the stored-meta bits, the first
+	 * flag, the queue phase, and MSS bits 13:10. Word 1 is zero.
+	 * Word 2 carries the header geometry and MSS bits 9:0. The
+	 * device posts no completion, so comp_req stays clear. */
+	exp_meta[0] = ENA_ETH_IO_TX_META_DESC_META_DESC_MASK |
+		      ENA_ETH_IO_TX_META_DESC_EXT_VALID_MASK |
+		      ENA_ETH_IO_TX_META_DESC_ETH_META_TYPE_MASK |
+		      ENA_ETH_IO_TX_META_DESC_META_STORE_MASK |
+		      ENA_ETH_IO_TX_META_DESC_FIRST_MASK |
+		      ENA_ETH_IO_TX_META_DESC_PHASE_MASK;
+	exp_meta[0] |=
+	    (uint32_t)(((1300u >> 10) << ENA_ETH_IO_TX_META_DESC_MSS_HI_SHIFT) &
+		       ENA_ETH_IO_TX_META_DESC_MSS_HI_MASK);
+	exp_meta[1] = 0;
+	exp_meta[2] =
+	    (uint32_t)(((1300u << ENA_ETH_IO_TX_META_DESC_MSS_LO_SHIFT) &
+			ENA_ETH_IO_TX_META_DESC_MSS_LO_MASK) |
+		       20u | (14u << ENA_ETH_IO_TX_META_DESC_L3_HDR_OFF_SHIFT) |
+		       (5u
+			<< ENA_ETH_IO_TX_META_DESC_L4_HDR_LEN_IN_WORDS_SHIFT));
+	exp_meta[3] = 0;
+
+	/* Data descriptor, transcribed from ena_com_prepare_tx() with
+	 * ena_tx_csum() policy: meta is first, so no FIRST bit here;
+	 * LAST and COMP_REQ set; phase set; length is the whole frame;
+	 * req_id 0; TSO_EN, IPv4/TCP protocol indices, and the L3 and
+	 * L4 checksum enables. l4_csum_partial stays clear on TSO.
+	 * Word 3 carries the header length 54 = L4 offset + L4 size,
+	 * the normal-queue rule of the ENA spec. */
+	exp_data[0] = (uint32_t)sizeof(frame) | ENA_ETH_IO_TX_DESC_PHASE_MASK |
+		      ENA_ETH_IO_TX_DESC_LAST_MASK |
+		      ENA_ETH_IO_TX_DESC_COMP_REQ_MASK;
+	exp_data[1] = (uint32_t)(ENA_ETH_IO_L3_PROTO_IPV4 |
+				 (ENA_ETH_IO_L4_PROTO_TCP
+				  << ENA_ETH_IO_TX_DESC_L4_PROTO_IDX_SHIFT) |
+				 ENA_ETH_IO_TX_DESC_L3_CSUM_EN_MASK |
+				 ENA_ETH_IO_TX_DESC_L4_CSUM_EN_MASK |
+				 ENA_ETH_IO_TX_DESC_TSO_EN_MASK);
+	exp_data[2] = 0x01000000u;
+	exp_data[3] =
+	    (uint32_t)((54u << ENA_ETH_IO_TX_DESC_HEADER_LENGTH_SHIFT) &
+		       ENA_ETH_IO_TX_DESC_HEADER_LENGTH_MASK);
+
+	pair = (const uint32_t *)ring->sq_virt;
+	for (w = 0; w < 4; w++) {
+		if (pair[w] != exp_meta[w]) {
+			printf("meta word %d: ours %#x upstream %#x\n", w,
+			       pair[w], exp_meta[w]);
+			mismatch++;
+		}
+		if (pair[4 + w] != exp_data[w]) {
+			printf("data word %d: ours %#x upstream %#x\n", w,
+			       pair[4 + w], exp_data[w]);
+			mismatch++;
+		}
+	}
+	assert(mismatch == 0);
+
+	/* Complete the request so the ring is clean for teardown. */
+	mock_ena_hw_emulate_tx(&g_hw, ring, 1);
+	assert(ena_tx_poll_completions(ring, 8, NULL) == 1);
 
 	teardown_test_adapter(&g_adapter);
 	ena_netdev_free(netdev);
@@ -2035,7 +2227,9 @@ int main(void)
 	test_register_teardown(test_validation_teardown);
 
 	RUN_TEST(test_validation_t3_nano_profile);
+	RUN_TEST(test_validation_gso_device_without_tso);
 	RUN_TEST(test_validation_gso_tso_meta_desc);
+	RUN_TEST(test_validation_gso_bytes_match_upstream);
 	RUN_TEST(test_validation_end_to_end_throughput);
 	RUN_TEST(test_validation_latency_roundtrip);
 	RUN_TEST(test_validation_jumbo_rx_dropped);

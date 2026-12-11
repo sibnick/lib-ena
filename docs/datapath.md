@@ -68,18 +68,28 @@ The driver currently implements single-descriptor transmit and receive processin
 
 ### 5.2 Technical Implications
 - **Jumbo Frames**: TX sends jumbo frames from one contiguous buffer of at least 9000 bytes. RX cannot receive them. Each RX descriptor holds one 2048-byte buffer (`ENA_RX_BUF_SIZE`). A completion longer than 2048 bytes is dropped, and the ring keeps working.
-- **TCP Segmentation Offload (TSO)**: Disabled. The TX path submits
-  the 16-byte metadata descriptor and the device completes the pair,
-  but no cut segment reaches the wire on any queue, so the driver does
-  not advertise TSO4. [Ticket ac1f94c400, defect b18e3ff663] Chained
+- **TCP Segmentation Offload (TSO)**: Capability-gated. The driver
+  reads the device stateless offload descriptor at init
+  (`GET_FEATURE`, `ENA_ADMIN_STATELESS_OFFLOAD_CONFIG`). It advertises
+  TSO4 and builds the 16-byte metadata descriptor only when the device
+  sets `tso_ipv4` (tx bit 5). The c6i device in the defect runs
+  answers tx_caps `0x00000003`: it reports no TSO to this driver. It completes the meta+data
+  pair and emits one whole frame per pair, so on that device the
+  driver keeps TSO4 off and drops GSO frames before they take a slot.
+  [Ticket ac1f94c400, defect b18e3ff663] Chained
   GSO frames are rejected because each packet maps to one descriptor.
 - **Buffer Allocation**: RX replenishment allocates single contiguous `uk_netbuf` instances of `ENA_RX_BUF_SIZE` (2048 bytes).
 
 ### 5.3 Roadmap for Scatter-Gather Support
 1. **Multi-Descriptor Submission**: Update `ena_tx_submit` to break multi-fragment `uk_netbuf` chains across consecutive SQ descriptors with `FIRST` and `LAST` flags.
 2. **Scatter RX Reassembly**: Track chained RX completions across descriptors before dispatching full packets to Unikraft netdev callbacks.
-3. **TSO Integration**: Blocked. The TX path populates the ENA TX
-   metadata descriptor with MSS and header offsets, and the device
-   completes the descriptors, but it emits no wire segments
-   [Ticket ac1f94c400, defect b18e3ff663]. Extending it to
-   multi-fragment GSO chains needs item 1 and a fixed wire path.
+3. **TSO Integration**: Ready on the driver side. The TX path builds
+   the ENA TX metadata descriptor and the byte layout matches upstream
+   `ena_com` word for word (test_validation_gso_bytes_match_upstream).
+   The driver sends it only when the device advertises `tso_ipv4`.
+   The defect runs used a c6i device with tx_caps `0x00000003`, which
+   reports no TSO to this driver, so no wire segments could appear
+   there [Ticket
+   ac1f94c400, defect b18e3ff663]. Re-run the probe on an instance
+   whose device advertises tso_ipv4 before enabling chains.
+   Extending it to multi-fragment GSO chains needs item 1.

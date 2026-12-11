@@ -7,6 +7,7 @@
 #include "ena.h"
 #include "ena_netdev.h"
 #include "ena_datapath.h"
+#include "ena_init.h"
 #include "ena_intr.h"
 
 #include <errno.h>
@@ -292,9 +293,13 @@ static void ena_netdev_cleanup_adapter_rings(struct ena_adapter *adapter)
 #endif
 }
 
-/* Inspect packet payload and classify L3 and L4 protocols */
+/* Inspect packet payload and classify L3 and L4 protocols.
+ * tso_supported comes from the device offload descriptor. A GSO frame
+ * only gets tso_en when the device advertises tso_ipv4.
+ * [Ticket b18e3ff663] */
 static void ena_netdev_classify_tx_pkt(const struct uk_netbuf *pkt,
-				       struct ena_tx_pkt *tx_pkt)
+				       struct ena_tx_pkt *tx_pkt,
+				       bool tso_supported)
 {
 	tx_pkt->l3_proto = ENA_ETH_IO_L3_PROTO_UNKNOWN;
 	tx_pkt->l4_proto = ENA_ETH_IO_L4_PROTO_UNKNOWN;
@@ -343,8 +348,9 @@ static void ena_netdev_classify_tx_pkt(const struct uk_netbuf *pkt,
 	}
 	/* GSO TCPv4: carry MSS and header geometry to the metadata
 	 * descriptor. Parse the headers the stack built. Reject a
-	 * malformed buffer instead of sending a broken TSO transaction:
-	 * without tso_en the caller drops the frame. [Ticket ac1f94c400] */
+	 * malformed buffer, and reject any GSO frame when the device
+	 * does not advertise tso_ipv4: without tso_en the caller drops
+	 * the frame. [Ticket ac1f94c400, b18e3ff663] */
 	if ((pkt->flags & UK_NETBUF_F_GSO_TCPV4) &&
 	    tx_pkt->l3_proto == ENA_ETH_IO_L3_PROTO_IPV4 &&
 	    tx_pkt->l4_proto == ENA_ETH_IO_L4_PROTO_TCP && pkt->gso_size != 0 &&
@@ -355,7 +361,8 @@ static void ena_netdev_classify_tx_pkt(const struct uk_netbuf *pkt,
 		if (ihl >= 20u && l4_off + 20u <= pkt->len) {
 			size_t l4_len = (size_t)(data[l4_off + 12] >> 4) * 4u;
 
-			if (l4_len >= 20u && l4_off + l4_len <= pkt->len) {
+			if (l4_len >= 20u && l4_off + l4_len <= pkt->len &&
+			    tso_supported) {
 				tx_pkt->tso_en = true;
 				tx_pkt->mss = pkt->gso_size;
 				tx_pkt->header_len = pkt->header_len;
@@ -363,12 +370,21 @@ static void ena_netdev_classify_tx_pkt(const struct uk_netbuf *pkt,
 				tx_pkt->l3_hdr_len = (uint8_t)ihl;
 				tx_pkt->l4_hdr_len_words =
 				    (uint8_t)(l4_len / 4u);
-				/* Like the upstream driver: pair the
-				 * partial sum with the complete flag,
-				 * so the device finishes one checksum
-				 * per segment. [Ticket ac1f94c400] */
-				if (pkt->flags & UK_NETBUF_F_PARTIAL_CSUM)
-					tx_pkt->l4_csum_partial = true;
+				/* Match upstream ena_tx_csum on TSO
+				 * frames: turn the L3 and L4 checksum
+				 * engines on and keep l4_csum_partial
+				 * clear. The device rebuilds one L4
+				 * pseudo-header per segment from the
+				 * metadata descriptor. Partial mode
+				 * makes the device seed the checksum
+				 * from the L4 field, and the spec
+				 * reserves it for IPv6 routing
+				 * headers. With it set, the fabric
+				 * dropped every cut segment. [Ticket
+				 * b18e3ff663] */
+				tx_pkt->l3_csum_en = true;
+				tx_pkt->l4_csum_en = true;
+				tx_pkt->l4_csum_partial = false;
 			}
 		}
 	}
@@ -684,11 +700,14 @@ static void ena_netdev_info_get(struct uk_netdev *dev,
 	info->nb_encap_rx = 0;
 	info->ioalign = ENA_NETDEV_IOALIGN;
 	info->in_queue_pairs = 1;
-	/* TSO4 stays withdrawn. ena_tx_submit writes the 16-byte
-	 * metadata descriptor and the device completes the pair, but
-	 * no cut segment reaches the wire on any queue.
-	 * [Ticket b18e3ff663] */
+	/* Advertise TSO4 only when the device advertises tso_ipv4 in
+	 * its stateless offload descriptor. Run 2 on the c6i device
+	 * (tx_caps 0x00000003) showed the device completes the meta+
+	 * data pair but emits one whole frame per pair: it reports no
+	 * TSO to this driver. [Ticket b18e3ff663] */
 	info->features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO;
+	if (adapter->offload_tx_caps & ENA_ADMIN_OFFLOAD_TX_TSO_IPV4)
+		info->features |= UK_NETDEV_F_TSO4;
 }
 
 static int ena_netdev_rxq_info_get(struct uk_netdev *dev,
@@ -1292,7 +1311,9 @@ int ena_netdev_tx_one(struct uk_netdev *dev __attribute__((unused)),
 	tx_pkt.netbuf = pkt;
 	tx_pkt.len = (uint32_t)pkt->len;
 	tx_pkt.phys_addr = phys;
-	ena_netdev_classify_tx_pkt(pkt, &tx_pkt);
+	ena_netdev_classify_tx_pkt(pkt, &tx_pkt,
+				   (queue->adapter->offload_tx_caps &
+				    ENA_ADMIN_OFFLOAD_TX_TSO_IPV4) != 0);
 
 	if ((pkt->flags & UK_NETBUF_F_GSO_TCPV4) && !tx_pkt.tso_en) {
 		/* The classifier could not describe this GSO frame.
@@ -1415,10 +1436,12 @@ static int ena_netdev_info_get(struct uk_netdev *dev,
 	info->min_mtu = ENA_MIN_MTU_LEN;
 	info->mtu = dev->adapter->mtu;
 	memcpy(info->hwaddr, dev->adapter->mac_addr, UK_NETDEV_MAC_ADDR_LEN);
-	/* TSO4 stays withdrawn: the device completes metadata
-	 * descriptor pairs but emits no wire segments.
-	 * [Ticket b18e3ff663] */
+	/* Advertise TSO4 only when the device advertises tso_ipv4.
+	 * The c6i device answers tx_caps 0x00000003: no TSO reported
+	 * to this driver. [Ticket b18e3ff663] */
 	info->features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO;
+	if (dev->adapter->offload_tx_caps & ENA_ADMIN_OFFLOAD_TX_TSO_IPV4)
+		info->features |= UK_NETDEV_F_TSO4;
 
 	return 0;
 }
@@ -1955,7 +1978,9 @@ static int ena_netdev_txq_xmit(struct uk_netdev *dev, uint16_t queue_id,
 	tx_pkt.netbuf = pkt;
 	tx_pkt.phys_addr = phys;
 	tx_pkt.len = (uint32_t)pkt->len;
-	ena_netdev_classify_tx_pkt(pkt, &tx_pkt);
+	ena_netdev_classify_tx_pkt(pkt, &tx_pkt,
+				   (dev->adapter->offload_tx_caps &
+				    ENA_ADMIN_OFFLOAD_TX_TSO_IPV4) != 0);
 
 	if ((pkt->flags & UK_NETBUF_F_GSO_TCPV4) && !tx_pkt.tso_en) {
 		/* The classifier could not describe this GSO frame.

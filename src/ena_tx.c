@@ -171,7 +171,13 @@ int ena_tx_submit(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 		meta_ctrl |= ENA_ETH_IO_TX_DESC_L3_CSUM_EN_MASK;
 	if (pkt->l4_csum_en)
 		meta_ctrl |= ENA_ETH_IO_TX_DESC_L4_CSUM_EN_MASK;
-	if (pkt->l4_csum_partial)
+	/* Never pair TSO_EN with l4_csum_partial. With TSO the device
+	 * rebuilds one L4 pseudo-header per segment from the metadata
+	 * descriptor. Partial mode seeds the checksum from the L4
+	 * field instead, and the spec reserves it for IPv6 routing
+	 * headers. The pair makes the fabric drop every cut segment.
+	 * [Ticket b18e3ff663] */
+	if (pkt->l4_csum_partial && !pkt->tso_en)
 		meta_ctrl |= ENA_ETH_IO_TX_DESC_L4_CSUM_PARTIAL_MASK;
 	if (pkt->df)
 		meta_ctrl |= ENA_ETH_IO_TX_DESC_DF_MASK;
