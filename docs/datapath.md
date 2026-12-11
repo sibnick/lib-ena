@@ -73,7 +73,7 @@ The driver currently implements single-descriptor transmit and receive processin
   (`GET_FEATURE`, `ENA_ADMIN_STATELESS_OFFLOAD_CONFIG`). It advertises
   TSO4 and builds the 16-byte metadata descriptor only when the device
   sets `tso_ipv4` (tx bit 5). The c6i device in the defect runs
-  answers tx_caps `0x00000003`: no TSO. It completes the meta+data
+  answers tx_caps `0x00000003`: it reports no TSO to this driver. It completes the meta+data
   pair and emits one whole frame per pair, so on that device the
   driver keeps TSO4 off and drops GSO frames before they take a slot.
   [Ticket ac1f94c400, defect b18e3ff663] Chained
@@ -88,7 +88,8 @@ The driver currently implements single-descriptor transmit and receive processin
    `ena_com` word for word (test_validation_gso_bytes_match_upstream).
    The driver sends it only when the device advertises `tso_ipv4`.
    The defect runs used a c6i device with tx_caps `0x00000003`, which
-   has no TSO, so no wire segments could appear there [Ticket
+   reports no TSO to this driver, so no wire segments could appear
+   there [Ticket
    ac1f94c400, defect b18e3ff663]. Re-run the probe on an instance
    whose device advertises tso_ipv4 before enabling chains.
    Extending it to multi-fragment GSO chains needs item 1.

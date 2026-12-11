@@ -58,14 +58,17 @@ whether the device advertises tso_ipv4 at all. The same build sends
 the burst to the instance own IP (hairpin), so the client capture also
 sees the frames the fabric loops back, whether or not the device cuts
 them. Run 3 result, and the root cause: the console shows
-"offload: tx_caps=0x00000003 tso_ipv4=0". The device does not offer
-TSO at all. It advertises L3 IPv4 checksum and partial L4 checksum
-only. It completes the meta+data pair, counts one tx_pkt, and sends
-the whole frame: correct behavior for a device with no TSO. The
-driver never read this descriptor, advertised TSO4 unconditionally,
-and sent TSO requests the device could not serve. No driver descriptor
-bug exists: run 3 hairpin frames show the same one-frame-per-pair
-emit, and the byte audit already matches upstream word for word.
+"offload: tx_caps=0x00000003 tso_ipv4=0". The device reports no TSO
+to this driver. It advertises L3 IPv4 checksum and partial L4
+checksum only. It completes the meta+data pair, counts one tx_pkt,
+and sends the whole frame: correct behavior for a device that
+reports no TSO. The driver never read this descriptor, advertised
+TSO4 unconditionally, and sent TSO requests the device did not
+serve. Follow-up for a future run: Linux reports os_type LINUX plus
+driver_supported_features in SET_HOST_INFO. This driver reports
+os_type DPDK with no feature bits. The device may size its reported
+offload words by driver identity. Report Linux-style host info and
+read tx_caps again before concluding the hardware lacks TSO.
 """
 
 import json

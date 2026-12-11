@@ -703,8 +703,8 @@ static void ena_netdev_info_get(struct uk_netdev *dev,
 	/* Advertise TSO4 only when the device advertises tso_ipv4 in
 	 * its stateless offload descriptor. Run 2 on the c6i device
 	 * (tx_caps 0x00000003) showed the device completes the meta+
-	 * data pair but emits one whole frame per pair: it does not
-	 * offer TSO. [Ticket b18e3ff663] */
+	 * data pair but emits one whole frame per pair: it reports no
+	 * TSO to this driver. [Ticket b18e3ff663] */
 	info->features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO;
 	if (adapter->offload_tx_caps & ENA_ADMIN_OFFLOAD_TX_TSO_IPV4)
 		info->features |= UK_NETDEV_F_TSO4;
@@ -1437,8 +1437,8 @@ static int ena_netdev_info_get(struct uk_netdev *dev,
 	info->mtu = dev->adapter->mtu;
 	memcpy(info->hwaddr, dev->adapter->mac_addr, UK_NETDEV_MAC_ADDR_LEN);
 	/* Advertise TSO4 only when the device advertises tso_ipv4.
-	 * The c6i device answers tx_caps 0x00000003: no TSO.
-	 * [Ticket b18e3ff663] */
+	 * The c6i device answers tx_caps 0x00000003: no TSO reported
+	 * to this driver. [Ticket b18e3ff663] */
 	info->features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO;
 	if (dev->adapter->offload_tx_caps & ENA_ADMIN_OFFLOAD_TX_TSO_IPV4)
 		info->features |= UK_NETDEV_F_TSO4;
