@@ -7,6 +7,7 @@
 #include "ena.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 
 /* Bounded poll budget for init commands (500ms at 100us per poll). */
@@ -283,6 +284,28 @@ int ena_llq_select_params(const struct ena_admin_feature_llq_desc *desc,
  * push buffer bounds check (bc517f28bd), and the BAR2 mapping (
  * 58f308f6e7, 02516d00bf). The CONFIG_LIBENA_LLQ switch keeps the
  * standard host-memory SQ path reachable. [Ticket 270874160b] */
+#if defined(__Unikraft__) && defined(CONFIG_LIBENA_LLQ)
+/*
+ * DIAGNOSTIC [Ticket da09e89ac1]: a copy of the last LLQ verdict
+ * line. On Nitro v4+ hosts the get-console-output ring holds about
+ * 2.8 KB. The post-probe lines push the LLQ line out of the ring
+ * before the first poll. A probe build repeats this snapshot as its
+ * last output, so the verdict stays in the ring tail. Host builds
+ * and builds without the probe gate print the same lines as before.
+ */
+static char s_llq_verdict[96];
+
+const char *ena_llq_verdict_snapshot(void)
+{
+	return s_llq_verdict;
+}
+#else
+const char *ena_llq_verdict_snapshot(void)
+{
+	return "";
+}
+#endif
+
 int ena_init_config_llq(struct ena_adapter *adapter)
 {
 	struct ena_admin_get_feat_inline get_req;
@@ -320,6 +343,10 @@ int ena_init_config_llq(struct ena_adapter *adapter)
 			    sizeof(get_req), &llq, sizeof(llq));
 	if (ret) {
 		ena_info("LLQ: not supported by device (%d)", ret);
+#if defined(__Unikraft__) && defined(CONFIG_LIBENA_LLQ)
+		snprintf(s_llq_verdict, sizeof(s_llq_verdict),
+			 "LLQ: not supported by device (%d)", ret);
+#endif
 		return 0;
 	}
 
@@ -336,6 +363,10 @@ int ena_init_config_llq(struct ena_adapter *adapter)
 	if (ret) {
 		ena_info("LLQ: required layout not supported by device (%d)",
 			 ret);
+#if defined(__Unikraft__) && defined(CONFIG_LIBENA_LLQ)
+		snprintf(s_llq_verdict, sizeof(s_llq_verdict),
+			 "LLQ: not supported by device: layout (%d)", ret);
+#endif
 		return 0;
 	}
 
@@ -358,6 +389,10 @@ int ena_init_config_llq(struct ena_adapter *adapter)
 			    sizeof(set_req), NULL, 0);
 	if (ret) {
 		ena_warn("LLQ: set feature failed (%d)", ret);
+#if defined(__Unikraft__) && defined(CONFIG_LIBENA_LLQ)
+		snprintf(s_llq_verdict, sizeof(s_llq_verdict),
+			 "LLQ: not supported by device: set failed (%d)", ret);
+#endif
 		return 0;
 	}
 
@@ -370,6 +405,11 @@ int ena_init_config_llq(struct ena_adapter *adapter)
 
 	ena_info("LLQ: enabled (entry_size=%u header_len=%u)", entry_size,
 		 header_len);
+#if defined(__Unikraft__) && defined(CONFIG_LIBENA_LLQ)
+	snprintf(s_llq_verdict, sizeof(s_llq_verdict),
+		 "LLQ: enabled (entry_size=%u header_len=%u)", entry_size,
+		 header_len);
+#endif
 	return 0;
 }
 

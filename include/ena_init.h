@@ -245,6 +245,18 @@ int ena_init_config_aenq(struct ena_adapter *adapter);
 int ena_init_config_llq(struct ena_adapter *adapter);
 
 /**
+ * Get the last LLQ negotiation verdict as one line, or an empty
+ * string before negotiation.
+ *
+ * DIAGNOSTIC helper for probe builds: the host console ring is
+ * small, so the probe re-prints this snapshot as its last output
+ * to keep the verdict in the ring tail. [Ticket da09e89ac1]
+ *
+ * @return Static string, never NULL.
+ */
+const char *ena_llq_verdict_snapshot(void);
+
+/**
  * Run full Phase 3 initialization sequence and negotiate device settings.
  *
  * @param adapter Pointer to the master ENA adapter structure.

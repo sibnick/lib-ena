@@ -53,6 +53,12 @@
 unsigned int uk_percore_heap_count(void);
 int uk_percore_heap_get(unsigned int i, __uptr *base, __sz *len);
 #endif
+
+/*
+ * LLQ verdict snapshot. It lives in lib-ena (src/ena_init.c).
+ * Used by the DIAGNOSTIC probe-halt gate only. [Ticket da09e89ac1]
+ */
+const char *ena_llq_verdict_snapshot(void);
 #include <lwip/timeouts.h>
 #include <lwip/netif.h>
 #include <lwip/etharp.h>
@@ -2074,13 +2080,14 @@ int main(int argc, char **argv)
     CONFIG_APPHTTPREPLYMC_PROBE_HALT
 	/*
 	 * DIAGNOSTIC [Ticket da09e89ac1]: stop here. The ENA driver
-	 * already printed its probe-time lines, including the LLQ
-	 * verdict marker, during bus probe. Starting the server here
-	 * would flood the small host console ring and push that line
-	 * out of the tail before get-console-output polls it. Park
-	 * with no further output. Never build a measured run with
-	 * this option on.
+	 * already negotiated LLQ during bus probe. On Nitro v4+ the
+	 * host console ring holds about 2.8 KB, so repeat the LLQ
+	 * verdict as the last line, then park. Starting the server
+	 * here would flood the ring and push the verdict out of the
+	 * tail before get-console-output polls it. Never build a
+	 * measured run with this option on.
 	 */
+	printf("httpreply-mc: [DIAGNOSTIC] %s\n", ena_llq_verdict_snapshot());
 	printf("httpreply-mc: [DIAGNOSTIC] probe halt, no further output\n");
 	for (;;)
 		uk_lcpu_halt();
