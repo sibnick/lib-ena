@@ -306,6 +306,15 @@ int ena_init_config_llq(struct ena_adapter *adapter);
 const char *ena_llq_verdict_snapshot(void);
 
 /**
+ * Get the last offload caps line ("offload: tx_caps=...") as one
+ * line, or an empty string before the read. Probe builds re-print
+ * it like the LLQ verdict snapshot. [Ticket 50409718fd]
+ *
+ * @return Static string, never NULL.
+ */
+const char *ena_offload_caps_snapshot(void);
+
+/**
  * Run full Phase 3 initialization sequence and negotiate device settings.
  *
  * @param adapter Pointer to the master ENA adapter structure.

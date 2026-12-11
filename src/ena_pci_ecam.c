@@ -26,6 +26,7 @@
 
 #include "ena.h"
 #include "ena_pci_ecam.h"
+#include "ena_pci_bar.h"
 
 /* Ports 0xCF8 and 0xCFC: the legacy config address and data pair. */
 #define ENA_PCI_CONFIG_ADDR 0xCF8u
@@ -490,6 +491,43 @@ int ena_pci_config_path_is_ecam(void)
 	return (s_nregions > 0);
 }
 
+/*
+ * Root bus for the bridge walk in src/ena_pci_bar.c. An
+ * absolute-mode fabric names bus 0 at offset 0, so the walk starts
+ * there. A spec-mode region starts at its own start_bus. With no
+ * region mapped the answer is 0 and no device reaches this path.
+ * [Ticket e6cded59ef]
+ */
+uint8_t ena_pci_ecam_root_bus(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < s_nregions; i++)
+		if (s_regions[i].abs_mode)
+			return 0;
+	return s_nregions ? s_regions[0].start_bus : 0;
+}
+
+/*
+ * Copy the physical span of every mapped ECAM window into out, as
+ * avoid ranges for the aperture search. These windows are live
+ * MMIO. [Ticket e6cded59ef]
+ */
+int ena_pci_ecam_window_spans(struct ena_mem_range *out, int max)
+{
+	int n = 0;
+	unsigned int i;
+
+	for (i = 0; i < s_nregions && n < max; i++) {
+		out[n].start = s_regions[i].base;
+		out[n].end = s_regions[i].base +
+			     (((uint64_t)s_regions[i].end_bus + 1u) << 20);
+		out[n].is_ram = 0;
+		n++;
+	}
+	return n;
+}
+
 uint32_t ena_pci_conf_read32(uint8_t bus, uint8_t dev, uint8_t func,
 			     uint32_t reg)
 {
@@ -683,6 +721,25 @@ static void ena_pci_ecam_setup(void)
 		s_regions[s_nregions].start_bus = infos[i].start_bus;
 		s_regions[s_nregions].end_bus = infos[i].end_bus;
 		s_regions[s_nregions].abs_mode = 0;
+
+		/* Prove the window takes writes now, on the last
+		 * page the map covers. The read-back of a
+		 * read-only config register is the safe target:
+		 * hardware drops writes to it. A read-only page
+		 * faults here, at a point that names itself,
+		 * rather than at the first BAR write later. The
+		 * EFI stub maps the reserved window read-only, so
+		 * ena_plat_map_mmio() must raise the permission.
+		 * [Ticket e6cded59ef] */
+		{
+			uint8_t offb = infos[i].end_bus;
+
+			ena_pci_ecam_write32(
+			    (volatile void *)win, offb, 31, 7, 0x00,
+			    ena_pci_ecam_read32((volatile void *)win, offb, 31,
+						7, 0x00));
+			ena_info("ecam: region %u window rw ok", i);
+		}
 		s_nregions++;
 	}
 	if (!s_nregions) {

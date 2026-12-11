@@ -22,6 +22,7 @@ TEST14 = $(BUILD)/test_tx_guard
 TEST15 = $(BUILD)/test_tfb_http
 TEST16 = $(BUILD)/test_respq
 TEST17 = $(BUILD)/test_ecam
+TEST18 = $(BUILD)/test_bar_assign
 
 ENA_SRCS = src/ena_pci.c src/ena_com.c src/ena_plat.c
 ENA_SRCS_P2 = src/ena_pci.c src/ena_com.c src/ena_admin.c src/ena_plat.c src/ena_init.c src/ena_datapath.c src/ena_tx.c src/ena_rx.c src/ena_rss.c
@@ -37,7 +38,7 @@ ENA_SRCS_P7 = src/ena_pci.c src/ena_com.c src/ena_admin.c src/ena_plat.c src/ena
 ENA_SRCS_P8 = src/ena_pci.c src/ena_com.c src/ena_admin.c src/ena_plat.c src/ena_init.c src/ena_datapath.c src/ena_tx.c src/ena_rx.c src/ena_intr.c src/ena_rss.c
 ENA_SRCS_P9 = src/ena_pci.c src/ena_com.c src/ena_admin.c src/ena_plat.c src/ena_init.c src/ena_datapath.c src/ena_tx.c src/ena_rx.c src/ena_intr.c src/ena_netdev.c src/ena_llq.c src/ena_rss.c
 ENA_SRCS_ALL = src/ena_pci.c src/ena_com.c src/ena_admin.c src/ena_plat.c src/ena_init.c src/ena_datapath.c src/ena_tx.c src/ena_rx.c src/ena_netdev.c src/ena_intr.c src/ena_llq.c src/ena_rss.c
-ENA_HDRS = include/ena.h include/ena_regs.h include/ena_plat.h include/ena_admin.h include/ena_init.h include/ena_datapath.h include/ena_netdev.h include/ena_intr.h include/ena_llq.h include/ena_rss.h include/ena_pci_ecam.h
+ENA_HDRS = include/ena.h include/ena_regs.h include/ena_plat.h include/ena_admin.h include/ena_init.h include/ena_datapath.h include/ena_netdev.h include/ena_intr.h include/ena_llq.h include/ena_rss.h include/ena_pci_ecam.h include/ena_pci_bar.h
 
 CLANG_FORMAT ?= clang-format
 # Project-owned C sources. The prune list skips vendored and generated trees:
@@ -59,7 +60,7 @@ sanitize: test-sanitize
 test-sanitize: CFLAGS += -O0 -fsanitize=address,undefined -g
 test-sanitize: clean test
 
-test: $(TEST1) $(TEST2) $(TEST3) $(TEST4) $(TEST5) $(TEST6) $(TEST7) $(TEST8) $(TEST9) $(TEST10) $(TEST11) $(TEST12) $(TEST13) $(TEST14) $(TEST15) $(TEST16) $(TEST17)
+test: $(TEST1) $(TEST2) $(TEST3) $(TEST4) $(TEST5) $(TEST6) $(TEST7) $(TEST8) $(TEST9) $(TEST10) $(TEST11) $(TEST12) $(TEST13) $(TEST14) $(TEST15) $(TEST16) $(TEST17) $(TEST18)
 	./$(TEST1)
 	./$(TEST2)
 	./$(TEST3)
@@ -77,6 +78,7 @@ test: $(TEST1) $(TEST2) $(TEST3) $(TEST4) $(TEST5) $(TEST6) $(TEST7) $(TEST8) $(
 	./$(TEST15)
 	./$(TEST16)
 	./$(TEST17)
+	./$(TEST18)
 
 $(TEST1): tests/test_pci_scaffold.c tests/mock_pci.c tests/mock_pci.h $(ENA_SRCS) $(ENA_HDRS)
 	@mkdir -p $(BUILD)
@@ -162,6 +164,14 @@ $(TEST16): tests/test_respq.c samples/httpreply-mc/tfb_respq.h samples/httpreply
 $(TEST17): tests/test_ecam.c src/ena_pci_ecam.c src/ena_pci.c $(ENA_HDRS)
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -o $@ tests/test_ecam.c src/ena_pci_ecam.c src/ena_pci.c
+
+# Host tests for driver-side BAR assignment: mocked fabric with a
+# zero-BAR ENA and root-port bridges, sizing math, aperture
+# placement, bridge window programming, readback verify, and the
+# assigned-BAR pass-through. [Ticket e6cded59ef]
+$(TEST18): tests/test_bar_assign.c src/ena_pci_bar.c src/ena_pci.c $(ENA_HDRS)
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) -o $@ tests/test_bar_assign.c src/ena_pci_bar.c src/ena_pci.c
 
 # Rewrite the C sources in place with the style in .clang-format at the repo
 # root. Aligned #define tables sit inside "clang-format off" guards, so the

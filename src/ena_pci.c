@@ -7,6 +7,7 @@
 #include "ena.h"
 #include "ena_netdev.h"
 #include "ena_pci_ecam.h"
+#include "ena_pci_bar.h"
 
 /* Supported ENA PCI device IDs (from reference/ena_pci_id_tbl.h) */
 static const struct ena_pci_id supported_pci_ids[] = {
@@ -494,6 +495,27 @@ int ena_pci_ecam_enumerate_from(volatile void *win, uint8_t start_bus,
 		pdev->state = PCI_DEVICE_STATE_RUNNING;
 		pdev->base = 0;
 		pdev->irq = (irq >> 24) & 0xFFu;
+
+#if defined(CONFIG_LIBENA_PCI_BAR_ASSIGN) && CONFIG_LIBENA_PCI_BAR_ASSIGN
+		/* UEFI on Nitro v4+ binds the ENA over ECAM with no
+		 * BAR addresses. Assign them before the probe so the
+		 * normal init can map and use them. Devices with
+		 * assigned BARs return here after one read, so this
+		 * step is invisible to every boot that already has
+		 * BARs. [Ticket e6cded59ef] */
+		{
+			struct ena_pci_bdf bdf = {hits[i].bus, hits[i].dev,
+						  hits[i].func};
+			int ret_bar;
+
+			ret_bar = ena_pci_bar_try_assign(&bdf);
+			if (ret_bar)
+				ena_warn(
+				    "pci: ecam: bar assign failed (%d), probe "
+				    "will reject the device",
+				    ret_bar);
+		}
+#endif
 
 		if (ena_pci_add_dev(pdev) < 0) {
 			ena_err("pci: ecam: bind failed for %02x:%02x.%u",

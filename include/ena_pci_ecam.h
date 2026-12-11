@@ -10,6 +10,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+struct ena_mem_range; /* aperture table, include/ena_pci_bar.h */
+
 /*
  * PCI config space through ECAM (Memory-mapped Configuration Access
  * Method) with an x86 port I/O fallback. On Nitro v4 and newer the
@@ -210,6 +212,18 @@ const char *ena_pci_config_path_snapshot(void);
 
 /* True when config accesses currently go through ECAM. */
 int ena_pci_config_path_is_ecam(void);
+
+/*
+ * Root bus for a bridge walk: 0 in absolute mode, else the start
+ * bus of the first mapped region. [Ticket e6cded59ef]
+ */
+uint8_t ena_pci_ecam_root_bus(void);
+
+/*
+ * Copy the physical spans of the mapped ECAM windows into out as
+ * avoid ranges. Return the number copied. [Ticket e6cded59ef]
+ */
+int ena_pci_ecam_window_spans(struct ena_mem_range *out, int max);
 
 /*
  * One-line ECAM evidence snapshot for the probe-halt re-print: raw
