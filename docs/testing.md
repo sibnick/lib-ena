@@ -39,7 +39,7 @@ lines 8 to 21 and builds it with the rules at lines 75 to 135.
 | `test_admin` | `tests/test_admin_queue.c` | Phase 2: admin command round trip, command id wrap, timeout and reset recovery, AENQ dispatch, fatal-error recovery, admin lock behaviour |
 | `test_init` | `tests/test_init.c` | Phase 3: device attributes, MTU set, host info, AENQ group configuration, LLQ negotiation |
 | `test_datapath` | `tests/test_datapath_rings.c` | Phase 4: ring allocation, hardware create and destroy, index and phase handling |
-| `test_tx` | `tests/test_tx_datapath.c` | Phase 5: transmit submit, doorbell, completion processing, request-id pool |
+| `test_tx` | `tests/test_tx_datapath.c` | Phase 5: transmit submit, TSO metadata descriptor, doorbell, completion processing, request-id pool |
 | `test_rx` | `tests/test_rx_datapath.c` | Phase 6: receive refill, poll, multi-descriptor chains |
 | `test_netdev` | `tests/test_netdev.c` | Phase 7: netdev operations, queue lifecycle, feature gating |
 | `test_intr` | `tests/test_intr.c` | Phase 8: MSI-X table setup, mask and unmask registers, coalescing, poll step engine |

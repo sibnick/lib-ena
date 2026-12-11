@@ -55,6 +55,38 @@ config APPHTTPREPLYMC_CONSOLE_STATS
 	  for latency benchmarks. Turn it on only for bring-up and
 	  debugging.
 
+config APPHTTPREPLYMC_TSO_PROBE
+	bool "Send GSO TCPv4 probe frames through the ENA TX path"
+	depends on APPHTTPREPLYMC
+	default n
+	help
+	  Diagnostic variant. A worker core that has served a client
+	  request builds GSO TCPv4 netbufs with three MSS segments each
+	  and sends them through the ENA TX path on its own queue, so an
+	  EC2 run can validate the TX metadata descriptor on real
+	  hardware. The probe starts after the first served request and
+	  stops after the per-core frame count. Keep this off for
+	  measurement configs. [Ticket ac1f94c400]
+
+config APPHTTPREPLYMC_TSO_PROBE_TARGET_IP
+	string "Target IPv4 address for TSO probe frames"
+	depends on APPHTTPREPLYMC_TSO_PROBE
+	default ""
+	help
+	  The IPv4 address of the same-subnet client that captures the
+	  probe frames. The probe resolves the client MAC through the
+	  core ARP table. [Ticket ac1f94c400]
+
+config APPHTTPREPLYMC_TSO_PROBE_FRAMES
+	int "Number of TSO probe frames to send"
+	depends on APPHTTPREPLYMC_TSO_PROBE
+	range 1 1000
+	default 12
+	help
+	  One frame every 250 ms. Each frame carries three MSS segments,
+	  so twelve frames put 36 segments on the wire. [Ticket
+	  ac1f94c400]
+
 config APPHTTPREPLYMC_NETLOG
 	bool "Mirror all console output to a ring and serve it at /__log"
 	depends on APPHTTPREPLYMC

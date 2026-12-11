@@ -221,6 +221,8 @@ struct uk_netbuf {
 	bool l3_csum_err;
 	bool l4_csum_err;
 	bool l4_csum_checked;
+	uint16_t header_len; /* GSO: header bytes copied per segment */
+	uint16_t gso_size;   /* GSO: max payload bytes per segment */
 	void *priv;
 };
 

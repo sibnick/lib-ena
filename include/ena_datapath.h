@@ -61,6 +61,23 @@ struct ena_eth_io_tx_desc {
 	uint32_t buff_addr_hi_hdr_sz;
 };
 
+/* 16-byte Transmit Metadata Descriptor. The TX path submits one before
+ * the data descriptor of a TSO frame. It carries the MSS and the header
+ * offsets the device needs to segment the frame. Matching
+ * reference/ena_eth_io_defs.h. */
+struct ena_eth_io_tx_meta_desc {
+	uint32_t len_ctrl; /* bit 23: meta_desc, bit 14: ext_valid,
+			    * bits 19:16: mss_hi, bit 20: eth_meta_type,
+			    * bit 21: meta_store, bit 24: phase,
+			    * bit 26: first */
+	uint32_t word1;	   /* bits 5:0: req_id_hi. Unused: the data
+			    * descriptor carries the request ID. */
+	uint32_t word2;	   /* bits 7:0: l3_hdr_len, bits 15:8: l3_hdr_off,
+			    * bits 21:16: l4_hdr_len_in_words,
+			    * bits 31:22: mss_lo */
+	uint32_t reserved;
+};
+
 /* 8-byte Transmit Completion Descriptor */
 struct ena_eth_io_tx_cdesc {
 	uint16_t req_id;
@@ -121,6 +138,44 @@ struct ena_eth_io_rx_cdesc_ext {
 #define ENA_ETH_IO_TX_DESC_LAST_MASK             0x08000000u
 #define ENA_ETH_IO_TX_DESC_COMP_REQ_SHIFT        28
 #define ENA_ETH_IO_TX_DESC_COMP_REQ_MASK         0x10000000u
+#define ENA_ETH_IO_TX_DESC_META_DESC_SHIFT       23
+#define ENA_ETH_IO_TX_DESC_META_DESC_MASK        0x00800000u
+// clang-format on
+
+/* TX Submission Descriptor buff_addr_hi_hdr_sz masks */
+// clang-format off
+#define ENA_ETH_IO_TX_DESC_ADDR_HI_MASK           0x0000FFFFu
+#define ENA_ETH_IO_TX_DESC_HEADER_LENGTH_SHIFT    24
+#define ENA_ETH_IO_TX_DESC_HEADER_LENGTH_MASK     0xFF000000u
+// clang-format on
+
+/* TX Metadata Descriptor len_ctrl masks */
+// clang-format off
+#define ENA_ETH_IO_TX_META_DESC_EXT_VALID_SHIFT          14
+#define ENA_ETH_IO_TX_META_DESC_EXT_VALID_MASK           0x00004000u
+#define ENA_ETH_IO_TX_META_DESC_MSS_HI_SHIFT             16
+#define ENA_ETH_IO_TX_META_DESC_MSS_HI_MASK              0x000F0000u
+#define ENA_ETH_IO_TX_META_DESC_ETH_META_TYPE_SHIFT      20
+#define ENA_ETH_IO_TX_META_DESC_ETH_META_TYPE_MASK       0x00100000u
+#define ENA_ETH_IO_TX_META_DESC_META_STORE_SHIFT         21
+#define ENA_ETH_IO_TX_META_DESC_META_STORE_MASK          0x00200000u
+#define ENA_ETH_IO_TX_META_DESC_META_DESC_SHIFT          23
+#define ENA_ETH_IO_TX_META_DESC_META_DESC_MASK           0x00800000u
+#define ENA_ETH_IO_TX_META_DESC_PHASE_SHIFT              24
+#define ENA_ETH_IO_TX_META_DESC_PHASE_MASK               0x01000000u
+#define ENA_ETH_IO_TX_META_DESC_FIRST_SHIFT              26
+#define ENA_ETH_IO_TX_META_DESC_FIRST_MASK               0x04000000u
+// clang-format on
+
+/* TX Metadata Descriptor word2 masks */
+// clang-format off
+#define ENA_ETH_IO_TX_META_DESC_L3_HDR_LEN_MASK            0x000000FFu
+#define ENA_ETH_IO_TX_META_DESC_L3_HDR_OFF_SHIFT           8
+#define ENA_ETH_IO_TX_META_DESC_L3_HDR_OFF_MASK            0x0000FF00u
+#define ENA_ETH_IO_TX_META_DESC_L4_HDR_LEN_IN_WORDS_SHIFT  16
+#define ENA_ETH_IO_TX_META_DESC_L4_HDR_LEN_IN_WORDS_MASK   0x003F0000u
+#define ENA_ETH_IO_TX_META_DESC_MSS_LO_SHIFT               22
+#define ENA_ETH_IO_TX_META_DESC_MSS_LO_MASK                0xFFC00000u
 // clang-format on
 
 /* TX Submission Descriptor meta_ctrl masks */
@@ -132,6 +187,8 @@ struct ena_eth_io_rx_cdesc_ext {
 #define ENA_ETH_IO_TX_DESC_L4_PROTO_IDX_MASK     0x00001F00u
 #define ENA_ETH_IO_TX_DESC_L3_CSUM_EN_MASK       0x00002000u
 #define ENA_ETH_IO_TX_DESC_L4_CSUM_EN_MASK       0x00004000u
+#define ENA_ETH_IO_TX_DESC_L4_CSUM_PARTIAL_SHIFT 17
+#define ENA_ETH_IO_TX_DESC_L4_CSUM_PARTIAL_MASK  0x00020000u
 #define ENA_ETH_IO_TX_DESC_REQ_ID_LO_SHIFT       22
 #define ENA_ETH_IO_TX_DESC_REQ_ID_LO_MASK        0xFFC00000u
 // clang-format on
@@ -215,6 +272,11 @@ struct ena_ring {
 	uint16_t sq_tail;	  /* Producer tail index */
 	uint16_t sq_head;	  /* Consumer head index */
 	uint8_t sq_phase;	  /* Current SQ phase bit (1 or 0) */
+	/* SQ descriptor slots the device has not completed. A plain
+	 * frame holds one slot. A TSO frame holds a metadata descriptor
+	 * plus a data descriptor. Submit adds, completion subtracts,
+	 * both under the ring lock. [Ticket ac1f94c400] */
+	uint16_t sq_descs_inflight;
 	uint16_t sq_idx;	  /* Device-assigned SQ hardware ID */
 	uint32_t sq_db_offset;	  /* Offset from BAR0 to SQ doorbell */
 	volatile uint32_t *sq_db; /* Mapped SQ doorbell address */
@@ -501,15 +563,24 @@ enum ena_eth_io_l4_proto_index {
 
 /* Transmit packet submission descriptor structure */
 struct ena_tx_pkt {
-	void *netbuf;	    /* Pointer to struct uk_netbuf */
-	uint64_t phys_addr; /* Physical DMA address of payload */
-	uint32_t len;	    /* Length of packet payload in bytes */
-	uint8_t l3_proto;   /* enum ena_eth_io_l3_proto_index */
-	uint8_t l4_proto;   /* enum ena_eth_io_l4_proto_index */
-	bool l3_csum_en;    /* Enable IPv4 checksum offload */
-	bool l4_csum_en;    /* Enable TCP/UDP checksum offload */
-	bool df;	    /* Don't fragment flag for IPv4 */
-	bool tso_en;	    /* TCP segmentation offload flag */
+	void *netbuf;	      /* Pointer to struct uk_netbuf */
+	uint64_t phys_addr;   /* Physical DMA address of payload */
+	uint32_t len;	      /* Length of packet payload in bytes */
+	uint8_t l3_proto;     /* enum ena_eth_io_l3_proto_index */
+	uint8_t l4_proto;     /* enum ena_eth_io_l4_proto_index */
+	bool l3_csum_en;      /* Enable IPv4 checksum offload */
+	bool l4_csum_en;      /* Enable TCP/UDP checksum offload */
+	bool l4_csum_partial; /* L4 field holds a partial sum to complete */
+	bool df;	      /* Don't fragment flag for IPv4 */
+	bool tso_en;	      /* TCP segmentation offload flag */
+	/* TSO fields. ena_tx_submit writes these into the metadata
+	 * descriptor that precedes the data descriptor when tso_en is
+	 * set. [Ticket ac1f94c400] */
+	uint16_t mss;		  /* Max segment size in bytes */
+	uint16_t header_len;	  /* Protocol header bytes of the frame */
+	uint8_t l3_hdr_off;	  /* L3 header offset from frame start */
+	uint8_t l3_hdr_len;	  /* L3 header length in bytes */
+	uint8_t l4_hdr_len_words; /* L4 header length in 4-byte words */
 };
 
 /* -------------------------------------------------------------------------
@@ -525,7 +596,10 @@ struct ena_tx_pkt {
 uint16_t ena_tx_free_space(const struct ena_ring *ring);
 
 /**
- * Write a transmit packet descriptor into the TX Submission Queue.
+ * Write transmit descriptors for one packet into the TX Submission Queue.
+ * A plain frame takes one data descriptor. A TSO frame takes a 16-byte
+ * metadata descriptor with MSS and header offsets, followed by the data
+ * descriptor. Both fill SQ slots.
  *
  * @param ring Pointer to the TX ring structure.
  * @param pkt Pointer to the transmit packet metadata and buffer info.

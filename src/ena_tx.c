@@ -22,6 +22,60 @@ uint16_t ena_tx_free_space(const struct ena_ring *ring)
 	return ring->free_req_count;
 }
 
+/* Write the 16-byte TX metadata descriptor for one TSO submission and
+ * advance the producer tail past it. The device reads MSS and header
+ * offsets from this descriptor, segments the frame, and caches the
+ * metadata on the queue (meta_store). The data descriptor written after
+ * it carries the request ID and the completion request, like the
+ * upstream ena_com TX meta path. The caller holds the ring lock.
+ * [Ticket ac1f94c400] */
+static void ena_tx_write_meta_desc(struct ena_ring *ring,
+				   const struct ena_tx_pkt *pkt)
+{
+	struct ena_eth_io_tx_meta_desc *meta_ring =
+	    (struct ena_eth_io_tx_meta_desc *)ring->sq_virt;
+	struct ena_eth_io_tx_meta_desc *meta;
+	uint32_t word0;
+	uint32_t word2;
+
+	meta = &meta_ring[ring->sq_tail & (ring->sq_depth - 1)];
+	memset(meta, 0, sizeof(*meta));
+
+	/* Word 0: meta_desc marker, extended metadata with offsets
+	 * (ext_valid), device-side cache store, first of transaction,
+	 * MSS bits 13:10, and the current phase. */
+	word0 = ENA_ETH_IO_TX_META_DESC_META_DESC_MASK |
+		ENA_ETH_IO_TX_META_DESC_EXT_VALID_MASK |
+		ENA_ETH_IO_TX_META_DESC_ETH_META_TYPE_MASK |
+		ENA_ETH_IO_TX_META_DESC_META_STORE_MASK |
+		ENA_ETH_IO_TX_META_DESC_FIRST_MASK;
+	word0 |= ((uint32_t)(pkt->mss >> 10)
+		  << ENA_ETH_IO_TX_META_DESC_MSS_HI_SHIFT) &
+		 ENA_ETH_IO_TX_META_DESC_MSS_HI_MASK;
+	if (ring->sq_phase)
+		word0 |= ENA_ETH_IO_TX_META_DESC_PHASE_MASK;
+	meta->len_ctrl = ena_cpu_to_le32(word0);
+
+	/* Word 2: MSS bits 9:0, and the header geometry the device
+	 * needs to rebuild headers for every segment. */
+	word2 = ((uint32_t)pkt->mss << ENA_ETH_IO_TX_META_DESC_MSS_LO_SHIFT) &
+		ENA_ETH_IO_TX_META_DESC_MSS_LO_MASK;
+	word2 |=
+	    (uint32_t)pkt->l3_hdr_len & ENA_ETH_IO_TX_META_DESC_L3_HDR_LEN_MASK;
+	word2 |= ((uint32_t)pkt->l3_hdr_off
+		  << ENA_ETH_IO_TX_META_DESC_L3_HDR_OFF_SHIFT) &
+		 ENA_ETH_IO_TX_META_DESC_L3_HDR_OFF_MASK;
+	word2 |= ((uint32_t)pkt->l4_hdr_len_words
+		  << ENA_ETH_IO_TX_META_DESC_L4_HDR_LEN_IN_WORDS_SHIFT) &
+		 ENA_ETH_IO_TX_META_DESC_L4_HDR_LEN_IN_WORDS_MASK;
+	meta->word2 = ena_cpu_to_le32(word2);
+
+	/* Advance producer tail index (monotonic unmasked counter) */
+	ring->sq_tail++;
+	if ((ring->sq_tail & (ring->sq_depth - 1)) == 0)
+		ring->sq_phase ^= 1;
+}
+
 int ena_tx_submit(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 		  uint16_t *out_req_id)
 {
@@ -29,8 +83,10 @@ int ena_tx_submit(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 	struct ena_eth_io_tx_desc *desc;
 	struct ena_tx_buffer *tx_buf;
 	uint16_t req_id;
+	uint16_t descs_used;
 	uint32_t len_ctrl;
 	uint32_t meta_ctrl;
+	uint32_t hdr_sz;
 	int ret;
 
 	if (!ring || !pkt || ring->ring_type != ENA_RING_TYPE_TX)
@@ -52,6 +108,18 @@ int ena_tx_submit(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 		return -EBUSY;
 	}
 
+	/* A TSO frame occupies two SQ slots: the metadata descriptor
+	 * and the data descriptor. Keep one slot clear of the device
+	 * head, like the upstream queue-space check, so the producer
+	 * cannot lap the consumer. [Ticket ac1f94c400] */
+	descs_used = pkt->tso_en ? 2 : 1;
+	if (descs_used > 1 &&
+	    (unsigned int)ring->sq_descs_inflight + descs_used >
+		(unsigned int)ring->sq_depth - 1u) {
+		ena_ring_unlock(ring);
+		return -EBUSY;
+	}
+
 	ret = ena_ring_req_id_alloc(ring, &req_id);
 	if (ret) {
 		ena_ring_unlock(ring);
@@ -67,8 +135,14 @@ int ena_tx_submit(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 	tx_buf->netbuf = pkt->netbuf;
 	tx_buf->phys_addr = pkt->phys_addr;
 	tx_buf->data_len = pkt->len;
-	tx_buf->num_descs = 1;
+	tx_buf->num_descs = descs_used;
 	tx_buf->req_id = req_id;
+
+	/* A TSO frame leads with the metadata descriptor. It is the
+	 * first descriptor of the transaction, so the data descriptor
+	 * below loses the FIRST bit. [Ticket ac1f94c400] */
+	if (pkt->tso_en)
+		ena_tx_write_meta_desc(ring, pkt);
 
 	/* Format TX submission descriptor */
 	desc_ring = (struct ena_eth_io_tx_desc *)ring->sq_virt;
@@ -81,9 +155,10 @@ int ena_tx_submit(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 		     << ENA_ETH_IO_TX_DESC_REQ_ID_HI_SHIFT);
 	if (ring->sq_phase)
 		len_ctrl |= ENA_ETH_IO_TX_DESC_PHASE_MASK;
-	len_ctrl |= ENA_ETH_IO_TX_DESC_FIRST_MASK |
-		    ENA_ETH_IO_TX_DESC_LAST_MASK |
-		    ENA_ETH_IO_TX_DESC_COMP_REQ_MASK;
+	if (!pkt->tso_en)
+		len_ctrl |= ENA_ETH_IO_TX_DESC_FIRST_MASK;
+	len_ctrl |=
+	    ENA_ETH_IO_TX_DESC_LAST_MASK | ENA_ETH_IO_TX_DESC_COMP_REQ_MASK;
 	desc->len_ctrl = ena_cpu_to_le32(len_ctrl);
 
 	/* Word 1: meta_ctrl */
@@ -96,21 +171,35 @@ int ena_tx_submit(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 		meta_ctrl |= ENA_ETH_IO_TX_DESC_L3_CSUM_EN_MASK;
 	if (pkt->l4_csum_en)
 		meta_ctrl |= ENA_ETH_IO_TX_DESC_L4_CSUM_EN_MASK;
+	if (pkt->l4_csum_partial)
+		meta_ctrl |= ENA_ETH_IO_TX_DESC_L4_CSUM_PARTIAL_MASK;
 	if (pkt->df)
 		meta_ctrl |= ENA_ETH_IO_TX_DESC_DF_MASK;
 	if (pkt->tso_en)
 		meta_ctrl |= ENA_ETH_IO_TX_DESC_TSO_EN_MASK;
 	desc->meta_ctrl = ena_cpu_to_le32(meta_ctrl);
 
-	/* Word 2 & 3: buffer physical address */
+	/* Word 2 & 3: buffer physical address. For a TSO frame, word 3
+	 * also carries the header length, like the upstream data
+	 * descriptor path. */
 	desc->buff_addr_lo = ena_cpu_to_le32((uint32_t)pkt->phys_addr);
-	desc->buff_addr_hi_hdr_sz =
-	    ena_cpu_to_le32((uint32_t)((pkt->phys_addr >> 32) & 0xFFFFu));
+	hdr_sz = (uint32_t)((pkt->phys_addr >> 32) &
+			    ENA_ETH_IO_TX_DESC_ADDR_HI_MASK);
+	if (pkt->tso_en)
+		hdr_sz |= ((uint32_t)pkt->header_len
+			   << ENA_ETH_IO_TX_DESC_HEADER_LENGTH_SHIFT) &
+			  ENA_ETH_IO_TX_DESC_HEADER_LENGTH_MASK;
+	desc->buff_addr_hi_hdr_sz = ena_cpu_to_le32(hdr_sz);
 
 	/* Advance producer tail index (monotonic unmasked counter) */
 	ring->sq_tail++;
 	if ((ring->sq_tail & (ring->sq_depth - 1)) == 0)
 		ring->sq_phase ^= 1;
+
+	/* Book the SQ slots this request holds until its completion.
+	 * [Ticket ac1f94c400] */
+	ring->sq_descs_inflight =
+	    (uint16_t)(ring->sq_descs_inflight + descs_used);
 
 	ring->tx_packets++;
 	ring->tx_bytes += pkt->len;
@@ -303,6 +392,17 @@ int ena_tx_poll_completions(struct ena_ring *ring, unsigned int budget,
 		}
 
 		ring->req_in_flight[req_id] = 0;
+
+		/* Return this request's SQ descriptor slots. A TSO
+		 * request holds a metadata descriptor plus a data
+		 * descriptor, so the count uses the tracked descriptor
+		 * count, not a fixed 1. [Ticket ac1f94c400] */
+		if (ring->buffers.tx_bufs &&
+		    ring->sq_descs_inflight >=
+			ring->buffers.tx_bufs[req_id].num_descs)
+			ring->sq_descs_inflight =
+			    (uint16_t)(ring->sq_descs_inflight -
+				       ring->buffers.tx_bufs[req_id].num_descs);
 
 		/* Reclaim this request's resources at completion time. The
 		 * netdev layer returns the matching bounce slot through the

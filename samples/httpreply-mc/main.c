@@ -42,6 +42,7 @@
 #include <uk/intctlr.h>
 #include <uk/print.h>
 #include <uk/netdev.h>
+#include <uk/netbuf.h>
 #if defined(CONFIG_LIBUKBOOT_PERCORE_HEAP) && CONFIG_LIBUKBOOT_PERCORE_HEAP
 #include <uk/allocbbuddy.h>
 
@@ -56,6 +57,7 @@ int uk_percore_heap_get(unsigned int i, __uptr *base, __sz *len);
 #include <lwip/netif.h>
 #include <lwip/etharp.h>
 #include <lwip/tcp.h>
+#include <lwip/ip4_addr.h>
 #include <lwip/memp.h>
 #include "netif/uknetdev.h"
 #include "lwip_percore.h"
@@ -541,6 +543,250 @@ static struct uk_netdev *mc_ena_netdev(void)
 	return dev;
 }
 
+#if CONFIG_APPHTTPREPLYMC_TSO_PROBE
+/*
+ * TSO probe (diagnostic variant). lwIP never emits GSO netbufs: the
+ * port copies every pbuf into a fresh netbuf before transmit, so stack
+ * traffic never carries GSO metadata. The probe therefore builds its
+ * own GSO TCPv4 netbuf and hands it to uk_netdev_tx_one() directly.
+ * Each worker core runs its own lwIP core and ARP table. A core
+ * starts probing only after it served a client request, so the target
+ * MAC already sits in that core's ARP table: the request response
+ * used it. The core sends one frame every 250 ms until the configured
+ * count, on its own TX queue. The device splits each frame into MSS
+ * segments from the TX metadata descriptor, so an EC2 run can see the
+ * effect of the TSO4 submission path on real hardware. The frames are
+ * out-of-state segments: the client kernel ignores them, and the
+ * client-side capture judges the per-segment checksums the device
+ * writes. [Ticket ac1f94c400]
+ */
+#define MC_TSO_MSS 1300
+#define MC_TSO_SEGMENTS 3
+#define MC_TSO_HDR 54
+#define MC_TSO_PAYLOAD (MC_TSO_MSS * MC_TSO_SEGMENTS)
+#define MC_TSO_FRAME (MC_TSO_HDR + MC_TSO_PAYLOAD)
+/* Full IPv4 total length of the GSO frame. The device rewrites it
+ * per segment. It must not reach the checksum seed. [Ticket
+ * ac1f94c400] */
+#define MC_TSO_TCP_LEN (20 + MC_TSO_PAYLOAD)
+#define MC_TSO_IP_LEN (20 + MC_TSO_TCP_LEN)
+#define MC_TSO_INTERVAL_NS ukarch_time_msec_to_nsec(250)
+
+static void mc_tso_put16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v >> 8);
+	p[1] = (uint8_t)v;
+}
+
+static void mc_tso_put32(uint8_t *p, uint32_t v)
+{
+	mc_tso_put16(p, (uint16_t)(v >> 16));
+	mc_tso_put16(p + 2, (uint16_t)v);
+}
+
+/* One's complement sum over bytes, read as big-endian words. The
+ * caller folds and inverts the result for a wire checksum field. */
+static uint32_t mc_tso_csum_add(const uint8_t *p, size_t len, uint32_t sum)
+{
+	size_t i;
+
+	for (i = 0; i + 1 < len; i += 2)
+		sum += ((uint32_t)p[i] << 8) | p[i + 1];
+	if (i < len)
+		sum += (uint32_t)p[i] << 8;
+	return sum;
+}
+
+static uint16_t mc_tso_csum_finish(uint32_t sum)
+{
+	while (sum >> 16)
+		sum = (sum & 0xFFFFu) + (sum >> 16);
+	return (uint16_t)~sum;
+}
+
+static int mc_tso_probe_send(struct uk_netdev *dev, uint16_t queue_id,
+			     const ip4_addr_t *dst, const struct eth_addr *dmac,
+			     unsigned int n)
+{
+	const struct uk_hwaddr *smac;
+	struct uk_netbuf *nb;
+	uint8_t *f;
+	uint32_t sum;
+	int ret;
+
+	smac = uk_netdev_hwaddr_get(dev);
+	if (!smac)
+		return -ENODEV;
+
+	/* Allocate from this core's partition, like the lwIP port's
+	 * output path: the default heap belongs to the boot core.
+	 * uk_netbuf_alloc_buf owns the data area: buflen covers the
+	 * whole frame, headroom 0, dtor NULL frees the buffer with
+	 * the last reference. [Ticket ac1f94c400] */
+	nb = uk_netbuf_alloc_buf(uk_alloc_get_current(), MC_TSO_FRAME, 64, 0, 0,
+				 NULL);
+	if (!nb)
+		return -ENOMEM;
+	f = (uint8_t *)nb->data;
+	memset(f, 0, MC_TSO_FRAME);
+
+	/* Ethernet header. The data pointer starts at the Ethernet
+	 * header, so the driver sees a whole frame. */
+	memcpy(f, dmac->addr, 6);
+	memcpy(f + 6, smac->addr_bytes, 6);
+	mc_tso_put16(f + 12, 0x0800);
+
+	/* IPv4 header at offset 14: IHL 5, TTL 64, proto TCP. */
+	f[14] = 0x45;
+	mc_tso_put16(f + 16, MC_TSO_IP_LEN);
+	mc_tso_put16(f + 18, (uint16_t)n);
+	f[22] = 64;
+	f[23] = 6;
+	mc_tso_put32(f + 26, ip4_addr_get_u32(netif_ip4_addr(netif_default)));
+	mc_tso_put32(f + 30, ip4_addr_get_u32(dst));
+	mc_tso_put16(f + 24,
+		     mc_tso_csum_finish(mc_tso_csum_add(f + 14, 20, 0)));
+
+	/* TCP header at offset 34: data offset 5, ACK and PSH. */
+	mc_tso_put16(f + 34, LISTEN_PORT);
+	mc_tso_put16(f + 36, LISTEN_PORT);
+	mc_tso_put32(f + 38, 1000u + n * MC_TSO_PAYLOAD);
+	mc_tso_put32(f + 42, 1);
+	f[46] = 0x50;
+	f[47] = 0x18;
+	mc_tso_put16(f + 48, 65535);
+
+	/* Payload: a fixed pattern. The device computes one TCP
+	 * checksum per segment from the partial sum below. */
+	memset(f + MC_TSO_HDR, 0xA5, MC_TSO_PAYLOAD);
+
+	/* Pseudo-header partial sum in the checksum field, without
+	 * the TCP length. With l4_csum_partial and TSO the spec
+	 * forbids the length in the seed: the device adds each
+	 * segment's own header, payload and length, then complements
+	 * once per segment. [Ticket ac1f94c400] */
+	sum = mc_tso_csum_add(f + 26, 8, 0);
+	sum += 6;
+	while (sum >> 16)
+		sum = (sum & 0xFFFFu) + (sum >> 16);
+	mc_tso_put16(f + 50, (uint16_t)sum);
+
+	nb->len = MC_TSO_FRAME;
+	nb->flags = UK_NETBUF_F_GSO_TCPV4 | UK_NETBUF_F_PARTIAL_CSUM;
+	nb->gso_size = MC_TSO_MSS;
+	nb->header_len = MC_TSO_HDR;
+	nb->csum_start = 34;
+	nb->csum_offset = 16;
+
+	ret = uk_netdev_tx_one(dev, queue_id, nb);
+	if (uk_netdev_status_successful(ret))
+		return ret;
+
+	/* The driver did not consume the buffer. Give it back. */
+	uk_netbuf_free(nb);
+	return (ret >= 0) ? -EIO : ret;
+}
+
+static void mc_tso_probe_tick(__nsec now, unsigned int core)
+{
+	static __nsec last[MC_MAX_WORKERS];
+	static unsigned int sent[MC_MAX_WORKERS];
+	static bool stop[MC_MAX_WORKERS];
+	static bool pending[MC_MAX_WORKERS];
+	static bool gate_open[MC_MAX_WORKERS];
+	static ip4_addr_t dst[MC_MAX_WORKERS];
+	const struct eth_addr *mac = NULL;
+	struct uk_netdev *dev;
+	struct lwip_core_state *cs;
+	unsigned int i;
+	int ret;
+
+	if (core >= MC_MAX_WORKERS || stop[core])
+		return;
+	if (sent[core] >= (unsigned int)CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES)
+		return;
+	if (pending[core] && now - last[core] < MC_TSO_INTERVAL_NS)
+		return;
+
+	/* Probe only from a core that served a request. That core
+	 * resolved the client MAC for the response, so its own ARP
+	 * table holds the entry. The client capture tools attach
+	 * before the gate requests, so the frames land inside the
+	 * capture window. [Ticket ac1f94c400] */
+	if (!mc_workers[core].req_count)
+		return;
+	if (!gate_open[core]) {
+		gate_open[core] = true;
+		printf("httpreply-mc: tso-probe c%u: gate open after %lu "
+		       "requests\n",
+		       core, (unsigned long)mc_workers[core].req_count);
+	}
+
+	if (!pending[core]) {
+		if (ip4addr_aton(CONFIG_APPHTTPREPLYMC_TSO_PROBE_TARGET_IP,
+				 &dst[core]) == 0) {
+			printf("httpreply-mc: tso-probe c%u: bad target ip"
+			       " '%s'\n",
+			       core, CONFIG_APPHTTPREPLYMC_TSO_PROBE_TARGET_IP);
+			stop[core] = true;
+			return;
+		}
+		pending[core] = true;
+		printf("httpreply-mc: tso-probe c%u: target %s, %d frames,"
+		       " %u B\n",
+		       core, CONFIG_APPHTTPREPLYMC_TSO_PROBE_TARGET_IP,
+		       CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES,
+		       (unsigned int)MC_TSO_FRAME);
+	}
+	/* Budget the tick before the lookup. A tick that waits for ARP
+	 * consumes its interval, so the loop cannot spam ARP. */
+	last[core] = now;
+
+	dev = mc_ena_netdev();
+	if (!dev || !netif_default)
+		return;
+
+	cs = lwip_get_core_state();
+	for (i = 0; i < ARP_TABLE_SIZE; i++) {
+		struct etharp_entry *e = &cs->arp_table[i];
+
+		if (e->state >= MC_ARP_STATE_STABLE &&
+		    ip4_addr_cmp(&e->ipaddr, &dst[core])) {
+			mac = &e->ethaddr;
+			break;
+		}
+	}
+	if (!mac) {
+		err_t ae = etharp_request(netif_default, &dst[core]);
+
+		if (ae != ERR_OK)
+			printf("httpreply-mc: tso-probe c%u: arp request"
+			       " err=%d\n",
+			       core, (int)ae);
+		return; /* Retry on the next tick. */
+	}
+
+	ret =
+	    mc_tso_probe_send(dev, (uint16_t)core, &dst[core], mac, sent[core]);
+	if (ret >= 0) {
+		sent[core]++;
+		if (sent[core] >=
+		    (unsigned int)CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES)
+			printf("httpreply-mc: tso-probe c%u: sent %u GSO"
+			       " frames, MSS %u, %u segments\n",
+			       core, sent[core], (unsigned int)MC_TSO_MSS,
+			       (unsigned int)(sent[core] * MC_TSO_SEGMENTS));
+	} else {
+		printf(
+		    "httpreply-mc: tso-probe c%u: send failed ret=%d at frame"
+		    " %u\n",
+		    core, ret, sent[core]);
+		if (sent[core] == 0)
+			stop[core] = true; /* TX path rejects the frame. */
+	}
+}
+#endif /* CONFIG_APPHTTPREPLYMC_TSO_PROBE */
+
 #if CONFIG_APPHTTPREPLYMC_CONSOLE_STATS
 static unsigned int mc_count_memp_free(void *head)
 {
@@ -718,6 +964,12 @@ static void drive_core_stack(int core_id)
 		else
 			mc_arp_adopt((unsigned int)core_id, now);
 	}
+
+#if CONFIG_APPHTTPREPLYMC_TSO_PROBE
+	/* TSO diagnostic: each core that served a request sends GSO
+	 * TCPv4 frames from its own queue. [Ticket ac1f94c400] */
+	mc_tso_probe_tick(now, (unsigned int)core_id);
+#endif
 }
 
 static int send_pending_response(struct worker_ctx *w, int fd,

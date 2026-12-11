@@ -149,9 +149,135 @@ static void test_validation_t3_nano_profile(void)
 	assert(info.max_tx_queues >= 1);
 	assert(info.features & UK_NETDEV_F_PARTIAL_CSUM);
 	assert(info.features & UK_NETDEV_F_LRO);
-	/* No TSO4: the TX path sends no metadata descriptor with MSS.
-	 * [Ticket 9efe01ed5f] */
-	assert(!(info.features & UK_NETDEV_F_TSO4));
+	/* TSO4: the TX path sends a metadata descriptor with MSS and
+	 * header offsets with each TSO frame. [Ticket ac1f94c400] */
+	assert(info.features & UK_NETDEV_F_TSO4);
+
+	teardown_test_adapter(&g_adapter);
+	ena_netdev_free(netdev);
+}
+
+/* 1b. GSO TCPv4 netbuf submit: the TX path must emit the 16-byte
+ * metadata descriptor with MSS and header offsets, set TSO_EN on
+ * the data descriptor, and reclaim both SQ slots at completion.
+ * [Ticket ac1f94c400] */
+static void test_validation_gso_tso_meta_desc(void)
+{
+	struct uk_netdev *netdev;
+	struct uk_netdev_conf conf;
+	struct uk_netbuf nb;
+	struct uk_netbuf tail_nb;
+	struct ena_ring *ring;
+	const struct ena_eth_io_tx_meta_desc *meta;
+	const struct ena_eth_io_tx_desc *desc;
+	uint8_t frame[54 + 2896];
+	uint16_t mss = 1448;
+	uint16_t req_id;
+	unsigned int cleaned = 0;
+	uint32_t meta_mss;
+
+	assert(setup_test_adapter(&g_hw, &g_adapter, 1500, 1500) == 0);
+	netdev = ena_netdev_alloc(&g_adapter);
+	assert(netdev != NULL);
+
+	memset(&conf, 0, sizeof(conf));
+	conf.nb_rx_queues = 1;
+	conf.nb_tx_queues = 1;
+	assert(netdev->ops->configure(netdev, &conf) == 0);
+	assert(netdev->ops->rxq_configure(netdev, 0, 32, NULL) == 0);
+	assert(netdev->ops->txq_configure(netdev, 0, 32, NULL) == 0);
+	assert(netdev->ops->dev_start(netdev) == 0);
+
+	ring = g_adapter.tx_rings[0];
+
+	/* Build one GSO super-frame: Ethernet + IPv4 (IHL 20) + TCP
+	 * (data offset 20) + 2 x MSS payload. */
+	memset(frame, 0, sizeof(frame));
+	frame[12] = 0x08;
+	frame[13] = 0x00;      /* ethertype IPv4 */
+	frame[14] = 0x45;      /* IPv4, IHL = 5 words */
+	frame[14 + 9] = 6;     /* next protocol TCP */
+	frame[34 + 12] = 0x50; /* TCP data offset = 5 words */
+
+	memset(&nb, 0, sizeof(nb));
+	nb.flags = UK_NETBUF_F_GSO_TCPV4 | UK_NETBUF_F_PARTIAL_CSUM;
+	nb.data = frame;
+	nb.len = sizeof(frame);
+	nb.phys_addr = 0x1000000; /* above the bounce threshold */
+	nb.gso_size = mss;
+	nb.header_len = 54;
+
+	assert(netdev->ops->txq_xmit(netdev, 0, &nb) == 0);
+
+	/* Two SQ slots: metadata descriptor, then data descriptor. */
+	assert(ring->sq_tail == 2);
+	assert(ring->sq_descs_inflight == 2);
+	req_id = 0;
+	assert(ring->buffers.tx_bufs[req_id].num_descs == 2);
+
+	meta = (const struct ena_eth_io_tx_meta_desc *)ring->sq_virt;
+	desc = (const struct ena_eth_io_tx_desc *)ring->sq_virt;
+
+	/* Meta descriptor: markers, first-of-transaction, and MSS. */
+	assert(meta[0].len_ctrl & ENA_ETH_IO_TX_META_DESC_META_DESC_MASK);
+	assert(meta[0].len_ctrl & ENA_ETH_IO_TX_META_DESC_EXT_VALID_MASK);
+	assert(meta[0].len_ctrl & ENA_ETH_IO_TX_META_DESC_ETH_META_TYPE_MASK);
+	assert(meta[0].len_ctrl & ENA_ETH_IO_TX_META_DESC_META_STORE_MASK);
+	assert(meta[0].len_ctrl & ENA_ETH_IO_TX_META_DESC_FIRST_MASK);
+	assert(meta[0].len_ctrl & ENA_ETH_IO_TX_META_DESC_PHASE_MASK);
+	meta_mss =
+	    (uint32_t)(((meta[0].word2 & ENA_ETH_IO_TX_META_DESC_MSS_LO_MASK) >>
+			ENA_ETH_IO_TX_META_DESC_MSS_LO_SHIFT) |
+		       (((meta[0].len_ctrl &
+			  ENA_ETH_IO_TX_META_DESC_MSS_HI_MASK) >>
+			 ENA_ETH_IO_TX_META_DESC_MSS_HI_SHIFT)
+			<< 10));
+	assert(meta_mss == mss);
+
+	/* Meta descriptor: header geometry from the parsed headers. */
+	assert((meta[0].word2 & ENA_ETH_IO_TX_META_DESC_L3_HDR_LEN_MASK) == 20);
+	assert(((meta[0].word2 & ENA_ETH_IO_TX_META_DESC_L3_HDR_OFF_MASK) >>
+		ENA_ETH_IO_TX_META_DESC_L3_HDR_OFF_SHIFT) == 14);
+	assert(((meta[0].word2 &
+		 ENA_ETH_IO_TX_META_DESC_L4_HDR_LEN_IN_WORDS_MASK) >>
+		ENA_ETH_IO_TX_META_DESC_L4_HDR_LEN_IN_WORDS_SHIFT) == 5);
+
+	/* Data descriptor: TSO_EN set, no FIRST (meta is first), LAST
+	 * and completion request kept, header length in word 3. */
+	assert((desc[1].len_ctrl & ENA_ETH_IO_TX_DESC_LENGTH_MASK) ==
+	       (uint32_t)nb.len);
+	assert(!(desc[1].len_ctrl & ENA_ETH_IO_TX_DESC_FIRST_MASK));
+	assert(desc[1].len_ctrl & ENA_ETH_IO_TX_DESC_LAST_MASK);
+	assert(desc[1].len_ctrl & ENA_ETH_IO_TX_DESC_COMP_REQ_MASK);
+	assert(desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_TSO_EN_MASK);
+	assert((desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_L3_CSUM_EN_MASK) &&
+	       (desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_L4_CSUM_EN_MASK));
+	assert(desc[1].meta_ctrl & ENA_ETH_IO_TX_DESC_L4_CSUM_PARTIAL_MASK);
+	assert(((desc[1].buff_addr_hi_hdr_sz &
+		 ENA_ETH_IO_TX_DESC_HEADER_LENGTH_MASK) >>
+		ENA_ETH_IO_TX_DESC_HEADER_LENGTH_SHIFT) == 54);
+
+	/* A malformed GSO buffer (no gso_size) must not reach the
+	 * device. The driver drops it and writes no descriptor. */
+	nb.gso_size = 0;
+	assert(netdev->ops->txq_xmit(netdev, 0, &nb) == -EINVAL);
+	assert(ring->sq_tail == 2);
+	nb.gso_size = mss;
+
+	/* A chained GSO buffer is rejected before it takes a slot. */
+	memset(&tail_nb, 0, sizeof(tail_nb));
+	nb.next = &tail_nb;
+	assert(netdev->ops->txq_xmit(netdev, 0, &nb) == -EINVAL);
+	assert(ring->sq_tail == 2);
+	nb.next = NULL;
+
+	/* One completion frees the request and both SQ slots. The mock
+	 * skips the meta descriptor when it scans the SQ ring. */
+	mock_ena_hw_emulate_tx(&g_hw, ring, 1);
+	assert(ena_tx_poll_completions(ring, 8, &cleaned) == 1);
+	assert(cleaned == 1);
+	assert(ring->sq_descs_inflight == 0);
+	assert(ena_tx_free_space(ring) == 32);
 
 	teardown_test_adapter(&g_adapter);
 	ena_netdev_free(netdev);
@@ -1909,6 +2035,7 @@ int main(void)
 	test_register_teardown(test_validation_teardown);
 
 	RUN_TEST(test_validation_t3_nano_profile);
+	RUN_TEST(test_validation_gso_tso_meta_desc);
 	RUN_TEST(test_validation_end_to_end_throughput);
 	RUN_TEST(test_validation_latency_roundtrip);
 	RUN_TEST(test_validation_jumbo_rx_dropped);
@@ -1935,7 +2062,7 @@ int main(void)
 	RUN_TEST(test_validation_per_core_run_to_completion);
 
 	printf("========================================\n");
-	printf("ALL PHASE 10 VALIDATION TESTS PASSED (25/25)\n");
+	printf("ALL PHASE 10 VALIDATION TESTS PASSED (26/26)\n");
 	printf("========================================\n");
 	return 0;
 }
