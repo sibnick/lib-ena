@@ -6,6 +6,7 @@
 
 #include "ena_plat.h"
 #include "ena_datapath.h"
+#include "ena_pci_ecam.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -228,37 +229,19 @@ void ena_plat_unmap_mmio(void *vaddr)
 #endif
 }
 
-/* PCI config space access (same method as the probe path in ena_pci.c).
- * The address and data port pair is guarded by the same lock, so a
- * config read or write is atomic against other cores.
- * [Ticket 6ea5533105] */
-static uint32_t s_plat_cfg_lock;
-
+/* PCI config space access through the shared path selector in
+ * src/ena_pci_ecam.c: ECAM when an MCFG table was found, else the
+ * locked port-I/O pair. Same path as the probe code in ena_pci.c.
+ * [Ticket 6ea5533105, f0ce614b47] */
 static uint32_t plat_pci_cfg_read(const struct pci_address *addr, uint32_t reg)
 {
-	uint32_t config_addr = (1u << 31) | ((uint32_t)addr->bus << 16) |
-			       ((uint32_t)addr->devid << 11) |
-			       ((uint32_t)addr->function << 8) | (reg & 0xFC);
-	uint32_t val;
-
-	ena_spin_lock(&s_plat_cfg_lock);
-	uk_arch_x86_64_outl(PCI_CONFIG_ADDR, config_addr);
-	val = uk_arch_x86_64_inl(PCI_CONFIG_DATA);
-	ena_spin_unlock(&s_plat_cfg_lock);
-	return val;
+	return ena_pci_conf_read32(addr->bus, addr->devid, addr->function, reg);
 }
 
 static void plat_pci_cfg_write(const struct pci_address *addr, uint32_t reg,
 			       uint32_t val)
 {
-	uint32_t config_addr = (1u << 31) | ((uint32_t)addr->bus << 16) |
-			       ((uint32_t)addr->devid << 11) |
-			       ((uint32_t)addr->function << 8) | (reg & 0xFC);
-
-	ena_spin_lock(&s_plat_cfg_lock);
-	uk_arch_x86_64_outl(PCI_CONFIG_ADDR, config_addr);
-	uk_arch_x86_64_outl(PCI_CONFIG_DATA, val);
-	ena_spin_unlock(&s_plat_cfg_lock);
+	ena_pci_conf_write32(addr->bus, addr->devid, addr->function, reg, val);
 }
 
 /* PCI capability ID for MSI-X (PCI revision 3.x). */

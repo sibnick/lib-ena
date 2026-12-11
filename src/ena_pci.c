@@ -6,6 +6,7 @@
 
 #include "ena.h"
 #include "ena_netdev.h"
+#include "ena_pci_ecam.h"
 
 /* Supported ENA PCI device IDs (from reference/ena_pci_id_tbl.h) */
 static const struct ena_pci_id supported_pci_ids[] = {
@@ -65,37 +66,20 @@ uint64_t ena_pci_bar_size_from_mask(uint32_t mask_lo, uint32_t mask_hi,
 #include "ena_intr.h"
 
 /*
- * Ports 0xCF8 and 0xCFC are one shared address and data pair. A second
- * core can write the address port between this core's address write and
- * its data access, so the pair needs a lock. [Ticket 6ea5533105]
+ * Config access goes through the shared path selector in
+ * src/ena_pci_ecam.c: the ECAM window when an ACPI MCFG table was
+ * found, else ports 0xCF8 and 0xCFC under the shared lock. On Nitro
+ * v4+ the ENA is reachable only through ECAM. [Ticket f0ce614b47]
  */
-static uint32_t s_pci_cfg_lock;
-
 static inline uint32_t pci_read32(const struct pci_address *addr, uint32_t reg)
 {
-	uint32_t config_addr = (1u << 31) | ((uint32_t)addr->bus << 16) |
-			       ((uint32_t)addr->devid << 11) |
-			       ((uint32_t)addr->function << 8) | (reg & 0xFC);
-	uint32_t val;
-
-	ena_spin_lock(&s_pci_cfg_lock);
-	uk_arch_x86_64_outl(PCI_CONFIG_ADDR, config_addr);
-	val = uk_arch_x86_64_inl(PCI_CONFIG_DATA);
-	ena_spin_unlock(&s_pci_cfg_lock);
-	return val;
+	return ena_pci_conf_read32(addr->bus, addr->devid, addr->function, reg);
 }
 
 static inline void pci_write32(const struct pci_address *addr, uint32_t reg,
 			       uint32_t val)
 {
-	uint32_t config_addr = (1u << 31) | ((uint32_t)addr->bus << 16) |
-			       ((uint32_t)addr->devid << 11) |
-			       ((uint32_t)addr->function << 8) | (reg & 0xFC);
-
-	ena_spin_lock(&s_pci_cfg_lock);
-	uk_arch_x86_64_outl(PCI_CONFIG_ADDR, config_addr);
-	uk_arch_x86_64_outl(PCI_CONFIG_DATA, val);
-	ena_spin_unlock(&s_pci_cfg_lock);
+	ena_pci_conf_write32(addr->bus, addr->devid, addr->function, reg, val);
 }
 
 static inline void pci_enable_device(const struct pci_address *addr)
@@ -263,7 +247,23 @@ static int ena_pci_add_dev(struct pci_device *pdev)
 	uint64_t bar2_phys = 0;
 	uint64_t bar2_size = 0;
 	uint32_t sts;
+	int i;
 	int ret;
+
+	/* Never probe one function twice. On hosts that expose the
+	 * device on both config paths, ukbus and the ECAM scan can
+	 * each reach it. The first path to arrive owns the device.
+	 * [Ticket f0ce614b47] */
+	for (i = 0; i < ENA_PCI_MAX_DEVS; i++) {
+		struct ena_uk_device *old = s_edevs[i];
+
+		if (old && old->pdev && old->pdev->addr.bus == pdev->addr.bus &&
+		    old->pdev->addr.devid == pdev->addr.devid &&
+		    old->pdev->addr.function == pdev->addr.function) {
+			ena_info("probe: device already bound, skip");
+			return 0;
+		}
+	}
 
 	/* 1. Read the BAR addresses and measure their sizes before Memory
 	 * Space is enabled. The size probe writes all ones to the BAR.
@@ -411,6 +411,86 @@ static struct pci_driver ena_pci_drv = {
     .device_ids = ena_pci_ids,
     .add_dev = ena_pci_add_dev,
 };
+
+/*
+ * ECAM enumeration support for src/ena_pci_ecam.c. On Nitro v4+ the
+ * port-I/O probe misses the ENA, so the ECAM path calls these after
+ * it maps the window. [Ticket f0ce614b47]
+ */
+
+/* True when the driver already owns at least one ENA device. */
+int ena_pci_devices_bound(void)
+{
+	int i;
+
+	for (i = 0; i < ENA_PCI_MAX_DEVS; i++)
+		if (s_edevs[i])
+			return 1;
+	return 0;
+}
+
+void ena_pci_ecam_enumerate_from(volatile void *win, uint8_t start_bus,
+				 uint8_t end_bus)
+{
+	struct ena_pci_scan_hit hits[ENA_PCI_MAX_DEVS];
+	int n, i;
+
+	n = ena_pci_ecam_scan(win, start_bus, end_bus, hits, ENA_PCI_MAX_DEVS);
+	if (n == 0) {
+		ena_warn("pci: ecam scan found no ENA device (bus %u-%u)",
+			 (unsigned)start_bus, (unsigned)end_bus);
+		return;
+	}
+	ena_info("pci: ecam scan found %d ENA device(s)", n);
+
+	for (i = 0; i < n && i < ENA_PCI_MAX_DEVS; i++) {
+		struct pci_device *pdev;
+		uint32_t rev_class;
+		uint32_t subsys;
+		uint32_t irq;
+
+		ena_info("pci: ecam: binding %02x:%02x.%u (%04x:%04x)",
+			 (unsigned)hits[i].bus, (unsigned)hits[i].dev,
+			 (unsigned)hits[i].func, hits[i].vendor_id,
+			 hits[i].device_id);
+
+		pdev = uk_calloc(uk_alloc_get_default(), 1, sizeof(*pdev));
+		if (!pdev) {
+			ena_err("pci: ecam: bind failed: out of memory");
+			continue;
+		}
+
+		rev_class = ena_pci_conf_read32(hits[i].bus, hits[i].dev,
+						hits[i].func, 0x08);
+		subsys = ena_pci_conf_read32(hits[i].bus, hits[i].dev,
+					     hits[i].func, 0x2C);
+		irq = ena_pci_conf_read32(hits[i].bus, hits[i].dev,
+					  hits[i].func, 0x3C);
+
+		pdev->id.class_id = (rev_class >> 24) & 0xFFu;
+		pdev->id.sub_class_id = (rev_class >> 16) & 0xFFu;
+		pdev->id.vendor_id = hits[i].vendor_id;
+		pdev->id.device_id = hits[i].device_id;
+		pdev->id.subsystem_vendor_id = (subsys >> 16) & 0xFFFFu;
+		pdev->id.subsystem_device_id = subsys & 0xFFFFu;
+
+		pdev->addr.domain = 0;
+		pdev->addr.bus = hits[i].bus;
+		pdev->addr.devid = hits[i].dev;
+		pdev->addr.function = hits[i].func;
+		pdev->drv = &ena_pci_drv;
+		pdev->state = PCI_DEVICE_STATE_RUNNING;
+		pdev->base = 0;
+		pdev->irq = (irq >> 24) & 0xFFu;
+
+		if (ena_pci_add_dev(pdev) < 0) {
+			ena_err("pci: ecam: bind failed for %02x:%02x.%u",
+				(unsigned)hits[i].bus, (unsigned)hits[i].dev,
+				(unsigned)hits[i].func);
+			uk_free(uk_alloc_get_default(), pdev);
+		}
+	}
+}
 
 PCI_REGISTER_DRIVER(&ena_pci_drv);
 

@@ -23,6 +23,20 @@ config LIBENA_LLQ
 	  Turn this on only after a device reports "LLQ: enabled" on the
 	  console. [Ticket 270874160b]
 
+config LIBENA_PCI_ECAM
+	bool "Access PCI config space via ECAM (ACPI MCFG) when present"
+	default y
+	help
+	  Reads the ACPI MCFG table from the EFI Configuration Table and
+	  routes PCI config accesses through the ECAM window it names.
+	  Nitro v4 and newer expose the ENA device only through ECAM, so
+	  port-I/O enumeration sees no device there. [Ticket f0ce614b47]
+
+	  On any failure - no EFI system table, no RSDP, no MCFG table,
+	  a bad checksum, or a failed mapping - the driver prints one
+	  reason line and keeps the legacy port-I/O path. Leave this on
+	  unless debugging the config path itself.
+
 config LIBENA_MAX_QUEUES
 	int "Maximum IO Queues per Device"
 	default 8
