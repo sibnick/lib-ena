@@ -571,6 +571,11 @@ static struct uk_netdev *mc_ena_netdev(void)
 #define MC_TSO_TCP_LEN (20 + MC_TSO_PAYLOAD)
 #define MC_TSO_IP_LEN (20 + MC_TSO_TCP_LEN)
 #define MC_TSO_INTERVAL_NS ukarch_time_msec_to_nsec(250)
+/* Print a progress line every N frames. The EC2 console ring lags,
+ * so a completion line at the last frame can fall outside the last
+ * console fetch. Progress lines make the send visible earlier.
+ * [Ticket 50409718fd] */
+#define MC_TSO_PROBE_PROGRESS_EVERY 6
 
 static void mc_tso_put16(uint8_t *p, uint16_t v)
 {
@@ -776,6 +781,12 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 			       " frames, MSS %u, %u segments\n",
 			       core, sent[core], (unsigned int)MC_TSO_MSS,
 			       (unsigned int)(sent[core] * MC_TSO_SEGMENTS));
+		else if ((sent[core] % MC_TSO_PROBE_PROGRESS_EVERY) == 0)
+			printf("httpreply-mc: tso-probe c%u: progress %u/%u"
+			       " frames\n",
+			       core, sent[core],
+			       (unsigned int)
+				   CONFIG_APPHTTPREPLYMC_TSO_PROBE_FRAMES);
 	} else {
 		printf(
 		    "httpreply-mc: tso-probe c%u: send failed ret=%d at frame"

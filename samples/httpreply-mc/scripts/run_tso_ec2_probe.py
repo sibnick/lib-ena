@@ -30,8 +30,16 @@ accepted and completed every meta-descriptor pair. No probe segments
 reached the capture, however. The probe seed broke one spec rule: with
 l4_csum_partial and TSO the pseudo-header seed must not include the
 TCP length (ena_eth_io_defs.h, word meta_ctrl bit 17). The fixed seed
-drops that term. Expect the next run to capture the segments; verify
-one run before trusting the verdict.
+drops that term.
+
+Runs 9 and 10 (confirming runs on the fixed seed, [Ticket 50409718fd])
+still captured zero 1354 B segments. Run 10 showed RSS steering the
+gate connection to queue 1, while run 8 probed from queue 0.
+Isolation variant: build configs/tso-isolation-q0.config. It turns RSS
+off, so the device sends all RX to queue 0, the gate lands on core 0,
+and the probe sends from queue 0 like run 8. The client now also
+copies the guest netlog (GET /__log) into netlog.txt, and the script
+polls the console until the probe completion line shows.
 """
 
 import json
@@ -98,6 +106,11 @@ echo "PROBE_FRAMES port {PROBE_PORT}:" >> /root/diag.txt
 tcpdump -r /root/cap.pcap -nn "tcp port {PROBE_PORT}" \\
     2>/dev/null | grep "{TARGET_PRIVATE_IP}.{PROBE_PORT} >" | wc -l \\
     >> /root/diag.txt
+# Copy the guest console ring through the app netlog endpoint. The
+# EC2 console API lags, and the security group blocks the workstation.
+# The in-subnet client reaches the target directly. [Ticket 50409718fd]
+curl -s --max-time 10 http://{TARGET_PRIVATE_IP}:{PROBE_PORT}/__log \\
+    -o /root/netlog.txt || echo "NETLOG_FETCH_FAILED" >> /root/diag.txt
 cd /root
 python3 -m http.server 80 &
 echo "ALL_DONE $(date)"
@@ -339,11 +352,31 @@ def main():
 
         import urllib.request
 
+        try:
+            netlog = urllib.request.urlopen(
+                f"http://{client_ip}/netlog.txt", timeout=15
+            ).read()
+            (SAMPLE_DIR / f"tso_probe_netlog_{DATE_STR}.txt").write_bytes(netlog)
+            print(f"[SUCCESS] Guest netlog fetched ({len(netlog)} bytes)")
+        except Exception as exc:
+            print(f"[WARN] Guest netlog fetch failed: {exc}")
+
         # Console first: it is the evidence that survives a failed
-        # capture download.
-        console = fetch_console(
-            target_id, SAMPLE_DIR / f"tso_probe_console_{DATE_STR}.txt"
-        )
+        # capture download. The EC2 ring lags behind real time, so
+        # poll until the probe completion or failure line shows up.
+        # [Ticket 50409718fd]
+        console = ""
+        for attempt in range(6):
+            console = fetch_console(
+                target_id, SAMPLE_DIR / f"tso_probe_console_{DATE_STR}.txt"
+            )
+            if "GSO frames" in console or "send failed" in console:
+                break
+            print(
+                f"[INFO] Probe end not in console yet "
+                f"(poll {attempt + 1}/6); waiting 20s"
+            )
+            time.sleep(20)
         for line in console.splitlines():
             if "tso-probe" in line:
                 print(f"[CONSOLE] {line}")
