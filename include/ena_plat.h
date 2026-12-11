@@ -64,6 +64,25 @@ void ena_plat_msix_diag(uint32_t *msgctl, uint32_t *t1_addr, uint32_t *t1_data,
 			uint32_t *t1_ctrl, uint32_t *pba0, uint32_t *irr,
 			uint32_t *isr);
 
+/*
+ * Map a device MMIO range so the driver can reach it. What the
+ * mapping depends on is the paging setup of the build:
+ *
+ * - With libukvmem, map the range at a fresh virtual address and
+ *   return that address.
+ * - With libukpaging, map the range one-to-one and return the
+ *   physical address. Only boot-info regions and explicit maps are
+ *   present in this mode, so a BAR is reachable only after this
+ *   call. [Ticket 757eb23525]
+ * - Otherwise the platform maps the physical range at boot time,
+ *   so return the physical address unchanged.
+ *
+ * Free the returned pointer with ena_plat_unmap_mmio() when the
+ * driver no longer needs it.
+ */
+void *ena_plat_map_mmio(uint64_t phys_addr, uint64_t size, const char *name);
+void ena_plat_unmap_mmio(void *vaddr);
+
 #else
 #include <stdio.h>
 #include <stdlib.h>
