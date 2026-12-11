@@ -392,6 +392,12 @@ The capture client always sits on `172.31.16.162`, the default probe
 target IP. Move the target off shared addresses when another run holds
 them. [Ticket ac1f94c400]
 
+For the queue-0 isolation variant (RSS off, all RX on queue 0), build
+from `configs/tso-isolation-q0.config` and add only the target IP
+line. The client copies the guest netlog (`GET /__log`) into
+`netlog.txt`, and the script polls the target console until the probe
+completion line shows. [Ticket 50409718fd]
+
 ## 9. Design Decisions
 
 ### Run-to-Completion Execution
