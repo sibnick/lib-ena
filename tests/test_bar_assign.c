@@ -51,6 +51,9 @@ struct mfn {
 struct mock_fabric {
 	struct mfn fn[MOCK_MAX_FN];
 	uint64_t reads, writes, bar_writes;
+	int mem_win_byte_only; /* Drop dword writes to 0x20, take byte
+				* writes: byte-only window model for
+				* the fallback path. [Ticket 43fddb4065] */
 };
 
 static struct mock_fabric g_fab;
@@ -156,6 +159,8 @@ static void fab_write(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
 	reg &= ~3u;
 	if (reg == 0x00 || reg == 0x0C)
 		return;
+	if (g_fab.mem_win_byte_only && reg == 0x20)
+		return; /* Byte-only model drops the dword write. */
 	if (reg >= 0x10 && reg <= 0x24 && f->hdr_type == 0) {
 		g_fab.bar_writes++;
 		f->bar_st[(int)((reg - 0x10u) / 4u)] = val;
@@ -164,7 +169,36 @@ static void fab_write(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
 	f->regs[reg / 4u] = val;
 }
 
-static const struct ena_pci_cfg_io fab_io = {fab_read, fab_write, NULL};
+/* Byte lanes of the same register file. [Ticket 43fddb4065] */
+static uint8_t fab_read8(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
+			 uint32_t reg)
+{
+	uint32_t d = fab_read(ctx, bus, dev, func, reg & ~3u);
+
+	return (uint8_t)(d >> ((reg & 3u) * 8u));
+}
+
+static void fab_write8(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
+		       uint32_t reg, uint8_t val)
+{
+	struct mfn *f;
+	uint32_t d, mask;
+
+	(void)ctx;
+	f = fab_find(bus, dev, func);
+	if (!f)
+		return;
+	g_fab.writes++;
+	if (reg >= 0x10 && reg < 0x24 && f->hdr_type == 0)
+		return; /* BAR bytes are not modelled. */
+	d = f->regs[(reg & ~3u) / 4u];
+	mask = 0xFFu << ((reg & 3u) * 8u);
+	f->regs[(reg & ~3u) / 4u] =
+	    (d & ~mask) | ((uint32_t)val << ((reg & 3u) * 8u));
+}
+
+static const struct ena_pci_cfg_io fab_io = {fab_read, fab_write, NULL,
+					     fab_read8, fab_write8};
 
 static struct ena_pci_bdf fab_bdf(uint8_t bus, uint8_t dev, uint8_t func)
 {
@@ -625,10 +659,11 @@ static void test_bridge_mem_window(void)
 	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBE00000ULL,
 					     0xBBF00000ULL) == 0);
 
-	/* Program the aperture: 1 MiB base and limit halves, and
-	 * Memory Space Enable. */
+	/* Program the aperture: base half at bits 15:4, limit half
+	 * at bits 31:20, and Memory Space Enable. [Ticket
+	 * 43fddb4065] */
 	ena_pci_bridge_mem_win_open(&fab_io, &b, 0xBBE00000ULL, 0xBBF00000ULL);
-	assert(br->regs[0x20 / 4] == ((0xBBEu << 4) | (0xBBEu << 16)));
+	assert(br->regs[0x20 / 4] == ((0xBBEu << 4) | (0xBBEu << 20)));
 	assert((br->regs[0x04 / 4] & 0x2u) != 0);
 	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBE00000ULL,
 					     0xBBF00000ULL) == 1);
@@ -644,17 +679,45 @@ static void test_bridge_mem_window(void)
 	fab_reset();
 	br = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
 	fab_set_buses(br, 1, 39, 39);
-	br->regs[0x20 / 4] = (0xC00u << 4) | (0xC02u << 16);
+	br->regs[0x20 / 4] = (0xC00u << 4) | (0xC02u << 20);
 	ena_pci_bridge_mem_win_open(&fab_io, &b, 0xBBE00000ULL, 0xBBF00000ULL);
-	assert(br->regs[0x20 / 4] == ((0xBBEu << 4) | (0xC02u << 16)));
+	assert(br->regs[0x20 / 4] == ((0xBBEu << 4) | (0xC02u << 20)));
 	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBE00000ULL,
 					     0xBBF00000ULL) == 1);
 	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xC0200000ULL,
 					     0xC0300000ULL) == 1);
 
 	/* A disabled window (base above limit) decodes nothing. */
-	br->regs[0x20 / 4] = (0x001u << 4) | (0x000u << 16);
+	br->regs[0x20 / 4] = (0x001u << 4) | (0x000u << 20);
 	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0, 0x1000) == 0);
+
+	/* Byte-only window model: dword writes to 0x20 are
+	 * dropped, byte writes decode. The opener verifies the
+	 * dword, retries bytes, and reports success. [Ticket
+	 * 43fddb4065] */
+	fab_reset();
+	br = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(br, 1, 39, 39);
+	g_fab.mem_win_byte_only = 1;
+	assert(ena_pci_bridge_mem_win_open(&fab_io, &b, 0xBBE00000ULL,
+					   0xBBF00000ULL) == 1);
+	assert(br->regs[0x20 / 4] == ((0xBBEu << 4) | (0xBBEu << 20)));
+
+	/* Without byte access the same drop shows as a failure,
+	 * not a silent no-op. */
+	fab_reset();
+	(void)fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(fab_find(1, 0, 0), 1, 39, 39);
+	g_fab.mem_win_byte_only = 1;
+	{
+		static const struct ena_pci_cfg_io no8 = {fab_read, fab_write,
+							  NULL, NULL, NULL};
+
+		assert(ena_pci_bridge_mem_win_open(&no8, &b, 0xBBE00000ULL,
+						   0xBBF00000ULL) == 0);
+	}
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBE00000ULL,
+					     0xBBF00000ULL) == 0);
 	printf("[PASS] test_bridge_mem_window passed\n");
 }
 

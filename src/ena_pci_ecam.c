@@ -584,6 +584,51 @@ void ena_pci_conf_write32(uint8_t bus, uint8_t dev, uint8_t func, uint32_t reg,
 	ena_spin_unlock(&s_conf_lock);
 }
 
+/*
+ * Single-byte config access. The ECAM window names one byte at
+ * home. The port-I/O path asserts one byte lane of the data port.
+ * The bridge window opener uses this form as a fallback when a
+ * dword write does not read back. [Ticket 43fddb4065]
+ */
+uint8_t ena_pci_conf_read8(uint8_t bus, uint8_t dev, uint8_t func, uint32_t reg)
+{
+	struct ena_ecam_region *r = ena_ecam_region(bus);
+	uint8_t val;
+
+	if (r)
+		return ena_pci_ecam_read8(r->win, ena_ecam_off_bus(r, bus), dev,
+					  func, reg);
+
+	ena_spin_lock(&s_conf_lock);
+	uk_arch_x86_64_outl(ENA_PCI_CONFIG_ADDR,
+			    (1u << 31) | ((uint32_t)bus << 16) |
+				((uint32_t)dev << 11) | ((uint32_t)func << 8) |
+				(reg & 0xFC));
+	val = uk_arch_x86_64_inb(ENA_PCI_CONFIG_DATA + (reg & 3u));
+	ena_spin_unlock(&s_conf_lock);
+	return val;
+}
+
+void ena_pci_conf_write8(uint8_t bus, uint8_t dev, uint8_t func, uint32_t reg,
+			 uint8_t val)
+{
+	struct ena_ecam_region *r = ena_ecam_region(bus);
+
+	if (r) {
+		ena_pci_ecam_write8(r->win, ena_ecam_off_bus(r, bus), dev, func,
+				    reg, val);
+		return;
+	}
+
+	ena_spin_lock(&s_conf_lock);
+	uk_arch_x86_64_outl(ENA_PCI_CONFIG_ADDR,
+			    (1u << 31) | ((uint32_t)bus << 16) |
+				((uint32_t)dev << 11) | ((uint32_t)func << 8) |
+				((uint32_t)reg & 0xFCu));
+	uk_arch_x86_64_outb(ENA_PCI_CONFIG_DATA + (reg & 3u), val);
+	ena_spin_unlock(&s_conf_lock);
+}
+
 #if defined(CONFIG_LIBENA_PCI_ECAM) && CONFIG_LIBENA_PCI_ECAM
 
 #include <stdarg.h>

@@ -392,10 +392,16 @@ static void bridge_mem_win_decode(const struct ena_pci_cfg_io *io,
 				  const struct ena_pci_bdf *br, uint64_t *start,
 				  uint64_t *end)
 {
+	/* Spec layout, matching Linux pci_setup_bridge_mmio(): the
+	 * base half sits at bits 15:4, the limit half at bits 31:20,
+	 * both holding address bits 31:20. An earlier read took the
+	 * limit from bits 27:16, four bits low, and the matching
+	 * write then landed the limit nibble in reserved bits.
+	 * [Ticket 43fddb4065] */
 	uint32_t bl = io->read32(io->ctx, br->bus, br->dev, br->func,
 				 ENA_BRIDGE_REG_MEM_BASE);
 	uint32_t base12 = (bl >> 4) & 0xFFFu;
-	uint32_t limit12 = (bl >> 16) & 0xFFFu;
+	uint32_t limit12 = (bl >> 20) & 0xFFFu;
 
 	/* Base above limit is closed. Base and limit both zero is
 	 * the reset default: no firmware leaves a real window
@@ -473,16 +479,16 @@ int ena_pci_bridge_mem_win_covers(const struct ena_pci_cfg_io *io,
 	return (s <= start && e >= end);
 }
 
-void ena_pci_bridge_mem_win_open(const struct ena_pci_cfg_io *io,
-				 const struct ena_pci_bdf *br, uint64_t start,
-				 uint64_t end)
+int ena_pci_bridge_mem_win_open(const struct ena_pci_cfg_io *io,
+				const struct ena_pci_bdf *br, uint64_t start,
+				uint64_t end)
 {
 	uint64_t s, e, base, limit;
-	uint32_t cmd, val;
+	uint32_t cmd, val, base12, limit12;
 
 	bridge_mem_win_decode(io, br, &s, &e);
 	if (s <= start && e >= end)
-		return;
+		return 1;
 
 	/* Widen over anything already open. The aperture must
 	 * decode, and a range firmware left for a device below the
@@ -500,7 +506,9 @@ void ena_pci_bridge_mem_win_open(const struct ena_pci_cfg_io *io,
 	if (limit >= ENA_PCI_BAR_4G)
 		limit = ENA_PCI_BAR_4G - 1;
 
-	val = (((base >> 20) & 0xFFFu) << 4) | (((limit >> 20) & 0xFFFu) << 16);
+	base12 = (uint32_t)((base >> 20) & 0xFFFu);
+	limit12 = (uint32_t)((limit >> 20) & 0xFFFu);
+	val = (base12 << 4) | (limit12 << 20);
 	io->write32(io->ctx, br->bus, br->dev, br->func,
 		    ENA_BRIDGE_REG_MEM_BASE, val);
 
@@ -508,6 +516,25 @@ void ena_pci_bridge_mem_win_open(const struct ena_pci_cfg_io *io,
 			 ENA_DEV_REG_COMMAND);
 	io->write32(io->ctx, br->bus, br->dev, br->func, ENA_DEV_REG_COMMAND,
 		    cmd | ENA_PCI_CMD_MEM);
+
+	if (ena_pci_bridge_mem_win_covers(io, br, start, end))
+		return 1;
+
+	/* The read back says the dword write did not take. Retry
+	 * byte-wise over the same field: base12 at bits 15:4,
+	 * limit12 at bits 31:20, one byte lane at a time. Return
+	 * the final coverage state. [Ticket 43fddb4065] */
+	if (!io->write8)
+		return 0;
+	io->write8(io->ctx, br->bus, br->dev, br->func, ENA_BRIDGE_REG_MEM_BASE,
+		   (uint8_t)(base12 << 4));
+	io->write8(io->ctx, br->bus, br->dev, br->func,
+		   ENA_BRIDGE_REG_MEM_BASE + 1u, (uint8_t)(base12 >> 4));
+	io->write8(io->ctx, br->bus, br->dev, br->func,
+		   ENA_BRIDGE_REG_MEM_BASE + 2u, (uint8_t)(limit12 << 4));
+	io->write8(io->ctx, br->bus, br->dev, br->func,
+		   ENA_BRIDGE_REG_MEM_BASE + 3u, (uint8_t)(limit12 >> 4));
+	return ena_pci_bridge_mem_win_covers(io, br, start, end);
 }
 
 uint64_t ena_pci_bar_place_span(const uint64_t size[6])
@@ -609,6 +636,18 @@ static void glue_write32(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
 {
 	(void)ctx;
 	ena_pci_conf_write32(bus, dev, func, reg, val);
+}
+static uint8_t glue_read8(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
+			  uint32_t reg)
+{
+	(void)ctx;
+	return ena_pci_conf_read8(bus, dev, func, reg);
+}
+static void glue_write8(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
+			uint32_t reg, uint8_t val)
+{
+	(void)ctx;
+	ena_pci_conf_write8(bus, dev, func, reg, val);
 }
 
 /* Verdict line. The boot print and the probe-halt re-print share
@@ -894,10 +933,12 @@ static int collect_avoids(const struct ena_pci_cfg_io *io,
 int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 {
 	static struct ena_mem_range occ[ENA_BAR_AVOID_MAX];
-	const struct ena_pci_cfg_io io = {glue_read32, glue_write32, NULL};
+	const struct ena_pci_cfg_io io = {glue_read32, glue_write32, NULL,
+					  glue_read8, glue_write8};
 	uint64_t size[6] = {0}, addr[6] = {0};
 	struct ena_pci_bdf chain[8];
 	int nchain = -1, nocc, i, placed, want64 = 1, have = 0;
+	int mem_ok = 0, mem_try = 0;
 	uint64_t total = 0, ap = 0, ap_size, align = 0, top_ram;
 	uint8_t root;
 
@@ -1004,8 +1045,17 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 				 * prefetchable. They route only
 				 * through the memory window, so
 				 * open it too. [Ticket 43fddb4065] */
-				ena_pci_bridge_mem_win_open(&io, &chain[i], ap,
-							    ap + ap_size);
+				mem_try++;
+				if (ena_pci_bridge_mem_win_open(
+					&io, &chain[i], ap, ap + ap_size))
+					mem_ok++;
+				else
+					ena_warn("bar assign: bridge "
+						 "%02x:%02x.%u mem window "
+						 "write did not take",
+						 (unsigned)chain[i].bus,
+						 (unsigned)chain[i].dev,
+						 (unsigned)chain[i].func);
 			}
 		}
 	}
@@ -1050,6 +1100,17 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 				break;
 			p += len;
 			room -= len;
+		}
+		/* Window programming verdict, ring-safe: memwin=ok/n
+		 * counts the chain bridges whose memory window read
+		 * back covering. [Ticket 43fddb4065] */
+		if (mem_try > 0 && room > 2) {
+			len = snprintf(p, (size_t)room, " memwin=%d/%d", mem_ok,
+				       mem_try);
+			if (len > 0 && len < room) {
+				p += len;
+				room -= len;
+			}
 		}
 		ena_info("%s", s_bar_line);
 	}

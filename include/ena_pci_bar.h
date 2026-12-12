@@ -43,6 +43,15 @@ struct ena_pci_cfg_io {
 	void (*write32)(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
 			uint32_t reg, uint32_t val);
 	void *ctx;
+	/*
+	 * Byte form, NULL when the path cannot name a single byte.
+	 * Window openers fall back to this form when a dword write
+	 * does not read back. [Ticket 43fddb4065]
+	 */
+	uint8_t (*read8)(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
+			 uint32_t reg);
+	void (*write8)(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
+		       uint32_t reg, uint8_t val);
 };
 
 /* BAR kinds decoded from the low dword type bits. */
@@ -177,11 +186,14 @@ int ena_pci_bridge_mem_win_covers(const struct ena_pci_cfg_io *io,
  * the window already covers the range. A non-prefetchable BAR
  * routes only through this window, so every ancestor bridge of a
  * 32-bit aperture needs it. start is 1 MiB aligned; the window is
- * 32-bit, 1 MiB granular. [Ticket 43fddb4065]
+ * 32-bit, 1 MiB granular. A dword write to 0x20 is verified by read
+ * back; when it does not take and the path offers byte access, the
+ * opener retries with byte writes and returns the final state.
+ * [Ticket 43fddb4065]
  */
-void ena_pci_bridge_mem_win_open(const struct ena_pci_cfg_io *io,
-				 const struct ena_pci_bdf *br, uint64_t start,
-				 uint64_t end);
+int ena_pci_bridge_mem_win_open(const struct ena_pci_cfg_io *io,
+				const struct ena_pci_bdf *br, uint64_t start,
+				uint64_t end);
 
 /*
  * Place, write, and verify all present BARs of one device inside

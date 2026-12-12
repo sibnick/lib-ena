@@ -204,6 +204,16 @@ void ena_pci_conf_write32(uint8_t bus, uint8_t dev, uint8_t func, uint32_t reg,
 			  uint32_t val);
 
 /*
+ * Byte form of the dispatched config access. ECAM names the byte
+ * directly; the port-I/O path asserts one data-port byte lane.
+ * [Ticket 43fddb4065]
+ */
+uint8_t ena_pci_conf_read8(uint8_t bus, uint8_t dev, uint8_t func,
+			   uint32_t reg);
+void ena_pci_conf_write8(uint8_t bus, uint8_t dev, uint8_t func, uint32_t reg,
+			 uint8_t val);
+
+/*
  * One-line snapshot of the selected config path, for the boot print
  * and the probe-halt re-print: "pci: config path ecam base=0x...
  * bus=<start>-<end>" or "pci: config path port-io (reason)".
