@@ -186,6 +186,15 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b);
  */
 const char *ena_pci_bar_assign_snapshot(void);
 
+/*
+ * One-line bridge-tree forensic snapshot: "pci: brtree n=<n>
+ * tgt=<bus> path=<chain> <bdf>><sec>-<sub> m<base>-<limit> ...".
+ * It lists every bridge the ECAM view holds with its window state,
+ * empty when no assignment ran. The boot print and the probe-halt
+ * re-print share it. [Ticket 43fddb4065]
+ */
+const char *ena_pci_bridge_tree_snapshot(void);
+
 #else /* __Unikraft__ */
 
 static inline int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)

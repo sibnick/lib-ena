@@ -33,6 +33,7 @@
 #define ENA_BRIDGE_REG_PREF_BASE 0x24u /* prefetch base|limit halves */
 #define ENA_BRIDGE_REG_PREF_BASE_HI 0x28u
 #define ENA_BRIDGE_REG_PREF_LIMIT_HI 0x2Cu
+#define ENA_BRIDGE_REG_MEM_BASE 0x20u /* memory base|limit halves */
 
 /* Device registers, PCI type-0 header. */
 #define ENA_DEV_REG_BAR0 0x10u
@@ -411,6 +412,7 @@ int ena_pci_bar_place(const struct ena_pci_cfg_io *io,
 
 #ifdef __Unikraft__
 
+#include <stdarg.h>
 #include <stdio.h>
 
 #include <uk/plat/common/bootinfo.h>
@@ -425,6 +427,7 @@ int ena_pci_bar_place(const struct ena_pci_cfg_io *io,
 
 /* ECAM region table helpers, src/ena_pci_ecam.c. */
 uint8_t ena_pci_ecam_root_bus(void);
+uint8_t ena_pci_ecam_max_bus(void);
 int ena_pci_ecam_window_spans(struct ena_mem_range *out, int max);
 
 static uint32_t glue_read32(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
@@ -455,6 +458,174 @@ static void bar_fail(const char *reason)
 	snprintf(s_bar_line, sizeof(s_bar_line), "pci: bar assign failed: %s",
 		 reason);
 	ena_err("%s", s_bar_line);
+}
+
+/*
+ * Bridge-tree forensic line. [Ticket 43fddb4065] The launch-3
+ * console proved the chain walk can fail with no view of the fabric
+ * behind it. This line lists every bridge the ECAM view holds: its
+ * secondary and subordinate buses, and its non-prefetchable memory
+ * window. The chain bridges come first, then the rest in scan
+ * order. The boot print and the probe-halt re-print share it, like
+ * the bar-assign verdict.
+ */
+#define ENA_BTREE_MAX 32
+static char s_btree_line[384];
+static int s_btree_done;
+
+const char *ena_pci_bridge_tree_snapshot(void)
+{
+	return s_btree_line;
+}
+
+/* Append one formatted piece to the forensic buffer. */
+static void btree_append(char **p, int *room, const char *fmt, ...)
+{
+	va_list ap;
+	int len;
+
+	if (*room < 2)
+		return;
+	va_start(ap, fmt);
+	len = vsnprintf(*p, (size_t)*room, fmt, ap);
+	va_end(ap);
+	if (len < 0)
+		return;
+	if (len >= *room)
+		len = *room - 1;
+	*p += len;
+	*room -= len;
+}
+
+/* Decode one bridge memory (non-prefetchable) window at 0x20. The
+ * halves hold address bits 31:20, so the window is 32-bit and
+ * decodes at the 1 MiB bridge granularity. end is exclusive. A
+ * window with base above limit decodes nothing. [Ticket 43fddb4065] */
+static void bridge_mem_win_decode(const struct ena_pci_cfg_io *io,
+				  const struct ena_pci_bdf *br, uint64_t *start,
+				  uint64_t *end)
+{
+	uint32_t bl = io->read32(io->ctx, br->bus, br->dev, br->func,
+				 ENA_BRIDGE_REG_MEM_BASE);
+	uint32_t base12 = (bl >> 4) & 0xFFFu;
+	uint32_t limit12 = (bl >> 16) & 0xFFFu;
+
+	if (base12 > limit12) {
+		*start = 0;
+		*end = 0;
+		return;
+	}
+	*start = (uint64_t)base12 << 20;
+	*end = ((uint64_t)limit12 << 20) + ENA_PCI_BAR_WIN_GRAN;
+}
+
+/* One bridge record: "bb:dd.f>sec-sub mbase-mlim", 1 MiB units. */
+static void btree_record(const struct ena_pci_cfg_io *io, char **p, int *room,
+			 const struct ena_pci_bdf *br)
+{
+	uint32_t buses = io->read32(io->ctx, br->bus, br->dev, br->func,
+				    ENA_BRIDGE_REG_BUS_NUMS);
+	uint64_t ms, me;
+
+	bridge_mem_win_decode(io, br, &ms, &me);
+	btree_append(p, room, " %02x:%02x.%u>%02x-%02x m%03x-%03x",
+		     (unsigned)br->bus, (unsigned)br->dev, (unsigned)br->func,
+		     (unsigned)((buses >> 8) & 0xFFu),
+		     (unsigned)((buses >> 16) & 0xFFu), (unsigned)(ms >> 20),
+		     me ? (unsigned)((me - 1) >> 20) : 0u);
+}
+
+/*
+ * Walk every bus the ECAM view covers, print one detail line per
+ * bridge, and build the compact forensic line. Run after the chain
+ * bridges get their windows, so the record shows the programmed
+ * state. Printed once per boot.
+ */
+static void bar_dump_bridge_tree(const struct ena_pci_cfg_io *io,
+				 const struct ena_pci_bdf *chain, int nchain,
+				 uint8_t target)
+{
+	struct ena_pci_bdf found[ENA_BTREE_MAX];
+	char *p = s_btree_line;
+	int room = (int)sizeof(s_btree_line);
+	uint8_t max_bus, bus, dev, func, nfunc;
+	int i, j, nfound = 0, total = 0, dup;
+
+	if (s_btree_done)
+		return;
+	s_btree_done = 1;
+
+	max_bus = ena_pci_ecam_max_bus();
+	for (bus = 1; bus <= max_bus; bus++) {
+		for (dev = 0; dev < 32; dev++) {
+			uint32_t htype;
+
+			if (!bridge_present(io, bus, dev, 0, &htype))
+				continue;
+			nfunc = (htype & 0x80u) ? 8 : 1;
+
+			for (func = 0; func < nfunc; func++) {
+				uint32_t buses;
+				struct ena_pci_bdf br = {bus, dev, func};
+				uint64_t ms, me, pw_s, pw_e;
+
+				if (func > 0 &&
+				    !bridge_present(io, bus, dev, func, &htype))
+					continue;
+				buses = io->read32(io->ctx, bus, dev, func,
+						   ENA_BRIDGE_REG_BUS_NUMS);
+				bridge_mem_win_decode(io, &br, &ms, &me);
+				bridge_win_decode(io, &br, &pw_s, &pw_e);
+				ena_info(
+				    "bar assign: br %02x:%02x.%u pri=%u "
+				    "sec=%u sub=%u mem=0x%lx-0x%lx "
+				    "pref=0x%lx-0x%lx",
+				    (unsigned)bus, (unsigned)dev,
+				    (unsigned)func, (unsigned)(buses & 0xFFu),
+				    (unsigned)((buses >> 8) & 0xFFu),
+				    (unsigned)((buses >> 16) & 0xFFu),
+				    (unsigned long)ms,
+				    me ? (unsigned long)(me - 1) : 0UL,
+				    (unsigned long)pw_s,
+				    pw_e ? (unsigned long)(pw_e - 1) : 0UL);
+				if (nfound < ENA_BTREE_MAX)
+					found[nfound++] = br;
+				total++;
+			}
+		}
+		if (bus == max_bus)
+			break; /* max_bus is uint8_t; stop before wrap */
+	}
+
+	btree_append(&p, &room, "pci: brtree n=%d tgt=%02x path:", total,
+		     (unsigned)target);
+	if (nchain > 0) {
+		btree_append(&p, &room, "%02x", (unsigned)chain[0].bus);
+		for (i = 0; i < nchain; i++) {
+			uint32_t buses =
+			    io->read32(io->ctx, chain[i].bus, chain[i].dev,
+				       chain[i].func, ENA_BRIDGE_REG_BUS_NUMS);
+			btree_append(&p, &room, ">%02x",
+				     (unsigned)((buses >> 8) & 0xFFu));
+		}
+	} else {
+		btree_append(&p, &room, "none");
+	}
+
+	/* Chain bridges first: they carry the programmed windows. */
+	for (i = 0; i < nchain; i++)
+		btree_record(io, &p, &room, &chain[i]);
+	for (j = 0; j < nfound; j++) {
+		dup = 0;
+		for (i = 0; i < nchain; i++)
+			if (found[j].bus == chain[i].bus &&
+			    found[j].dev == chain[i].dev &&
+			    found[j].func == chain[i].func)
+				dup = 1;
+		if (!dup)
+			btree_record(io, &p, &room, &found[j]);
+	}
+	ena_info("%s", s_btree_line);
 }
 
 /* Collect the RAM-backed boot memory map into the occupied table.
@@ -672,6 +843,8 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 						ap + ap_size);
 		}
 	}
+	bar_dump_bridge_tree(&io, nchain > 0 ? chain : NULL,
+			     nchain > 0 ? nchain : 0, b->bus);
 
 	/* 4. Write the BARs and verify the readback. */
 	placed = ena_pci_bar_place(&io, b, ap, ap_size, size, addr);

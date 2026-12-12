@@ -509,6 +509,22 @@ uint8_t ena_pci_ecam_root_bus(void)
 }
 
 /*
+ * Largest bus number any mapped ECAM region covers. The bridge-tree
+ * diagnostic in src/ena_pci_bar.c bounds its scan with it.
+ * [Ticket 43fddb4065]
+ */
+uint8_t ena_pci_ecam_max_bus(void)
+{
+	uint8_t max = 0;
+	unsigned int i;
+
+	for (i = 0; i < s_nregions; i++)
+		if (s_regions[i].end_bus > max)
+			max = s_regions[i].end_bus;
+	return max;
+}
+
+/*
  * Copy the physical span of every mapped ECAM window into out, as
  * avoid ranges for the aperture search. These windows are live
  * MMIO. [Ticket e6cded59ef]
