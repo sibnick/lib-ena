@@ -1935,6 +1935,13 @@ static __noreturn void worker_thread(void *arg)
 extern void _ukplat_syscall(void);
 #endif /* CONFIG_HAVE_SYSCALL */
 
+/* AP boot machinery. Only the multi-core boot path uses it. A
+ * 1-vCPU build, for example the qemu-1q variant, has no AP and no
+ * struct uk_lcpu fn member, because HAVE_SMP defaults off when
+ * CONFIG_UKPLAT_CPU_MAXCOUNT is 1. Same condition as
+ * mc_boot_secondary_cores below. */
+#if CONFIG_HAVE_SMP && (CONFIG_UKPLAT_CPU_MAXCOUNT > 1)
+
 /* AP entry thunk. The trampoline runs on the boot page table, which
  * identity-maps the first 4 GiB only, while the ELF loader places the
  * AP stack above that range. It also leaves EFER without SCE and NXE
@@ -2048,6 +2055,8 @@ static __noreturn void mc_secondary_main(void *arg)
 	while (1)
 		uk_sched_yield();
 }
+
+#endif /* CONFIG_HAVE_SMP && CONFIG_UKPLAT_CPU_MAXCOUNT > 1 */
 
 static void mc_boot_secondary_cores(void)
 {

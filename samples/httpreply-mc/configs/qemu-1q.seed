@@ -15,6 +15,9 @@
 #   CONFIG_LIBUKNETDEV_MAXNBQUEUES=1
 #   CONFIG_LWIP_NUM_TCPCON=8192
 #   CONFIG_LIBPOSIX_FDTAB_MAXFDS=8192
+# With CONFIG_UKPLAT_CPU_MAXCOUNT=1 the fork default clears
+# CONFIG_HAVE_SMP. main.c builds the AP boot machinery only under
+# HAVE_SMP and MAXCOUNT > 1, so the 1-CPU variant compiles it out.
 # Then run make all. Keep lib-ena selected: the app Config.uk selects
 # it, and the ENA driver stays idle under QEMU because no ENA PCI
 # device (1d0f) is present.
