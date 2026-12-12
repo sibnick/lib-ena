@@ -283,6 +283,14 @@ def deviations(args, plan):
             "loaded with wrk 4.x. JSON points stay single-request, "
             "as in the official toolset."
         )
+        dev.append(
+            "wrk latency columns are invalid with a pipeline script. "
+            "wrk stamps one start time per connection and a script "
+            "write overwrites it, so percentiles can read 0. Through- "
+            "put columns stay valid. The official toolset has the same "
+            "limitation. Read req/s, not latency, from pipelined "
+            "points. [Ticket c5408a53e8]"
+        )
     else:
         dev.append(
             "Client-side pipelining: standard wrk 4.x uses one request in "
@@ -398,7 +406,7 @@ run_point() {{
         f=/root/w_${{ep}}_c${{c}}_r${{r}}.txt
         T0=$(date +%s); S1=$(cpu_snap)
         RC=0
-        timeout --kill-after=10s $((DUR+40))s wrk -t{args.client_threads} -c$c -d${{DUR}}s --latency http://{TARGET_PRIVATE_IP}:8080/$ep $EXTRA > $f 2>&1 || RC=$?
+        timeout --kill-after=10s $((DUR+{40 if args.pipeline_depth <= 0 else 90}))s wrk -t{args.client_threads} -c$c -d${{DUR}}s --latency http://{TARGET_PRIVATE_IP}:8080/$ep $EXTRA > $f 2>&1 || RC=$?
         S2=$(cpu_snap); T1=$(date +%s)
         BUSY=$(awk -v s1="$S1" -v s2="$S2" 'BEGIN {{
             split(s1, a, " "); split(s2, b, " ")
