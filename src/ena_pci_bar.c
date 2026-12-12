@@ -282,6 +282,83 @@ int ena_pci_bridge_chain(const struct ena_pci_cfg_io *io, uint8_t root_bus,
 	return chain_walk(io, root_bus, target_bus, chain, max, 0);
 }
 
+/*
+ * Find the bridge chain above a bus by walking upstream from it.
+ * The launch-1 forensic line proved the c7a fabric hides one hop:
+ * the ENA sits on bus 39 behind bridges 38, 37, and 36, but no
+ * visible bridge names secondary 36. The parent of bus 36 is a root
+ * port the ECAM view does not hold, so a walk that starts at the
+ * root and follows secondary and subordinate ranges can never reach
+ * the fabric. The upstream walk needs no root: take the bridge with
+ * secondary equal to the device bus, then the bridge with secondary
+ * equal to that bridge's primary, and stop when no bridge claims
+ * that bus. Return the chain root-first, or -1 when no bridge
+ * claims the target. [Ticket 43fddb4065]
+ */
+int ena_pci_bridge_chain_up(const struct ena_pci_cfg_io *io, uint8_t first_bus,
+			    uint8_t last_bus, uint8_t target,
+			    struct ena_pci_bdf *chain, int max)
+{
+	struct ena_pci_bdf found[ENA_PCI_BAR_MAX_HOPS + 1];
+	uint8_t pris[ENA_PCI_BAR_MAX_HOPS + 1];
+	uint8_t cur = target;
+	int n = 0, i;
+
+	if (!io || !chain || max <= 0)
+		return -1;
+
+	while (n < max && n <= ENA_PCI_BAR_MAX_HOPS) {
+		uint8_t bus, dev, func, nfunc;
+		int hit = 0;
+
+		for (bus = first_bus; bus <= last_bus && !hit; bus++) {
+			for (dev = 0; dev < 32 && !hit; dev++) {
+				uint32_t htype;
+
+				if (!bridge_present(io, bus, dev, 0, &htype))
+					continue;
+				nfunc = (htype & 0x80u) ? 8 : 1;
+
+				for (func = 0; func < nfunc; func++) {
+					uint32_t buses, pri, sec;
+					struct ena_pci_bdf br = {bus, dev,
+								 func};
+
+					if (func > 0 &&
+					    !bridge_present(io, bus, dev, func,
+							    &htype))
+						continue;
+					buses =
+					    io->read32(io->ctx, bus, dev, func,
+						       ENA_BRIDGE_REG_BUS_NUMS);
+					pri = buses & 0xFFu;
+					sec = (buses >> 8) & 0xFFu;
+					if (sec != cur || sec == 0 ||
+					    pri == sec)
+						continue;
+					found[n] = br;
+					pris[n] = pri;
+					hit = 1;
+					break;
+				}
+			}
+			if (bus == last_bus)
+				break; /* last_bus is uint8_t; stop before wrap
+					*/
+		}
+		if (!hit)
+			break;
+		cur = pris[n];
+		n++;
+	}
+
+	if (n == 0)
+		return -1;
+	for (i = 0; i < n; i++)
+		chain[i] = found[n - 1 - i];
+	return n;
+}
+
 /* Decode one bridge prefetch window. end is exclusive. */
 static void bridge_win_decode(const struct ena_pci_cfg_io *io,
 			      const struct ena_pci_bdf *br, uint64_t *start,
@@ -347,19 +424,36 @@ void ena_pci_bridge_open_win(const struct ena_pci_cfg_io *io,
 			     const struct ena_pci_bdf *br, uint64_t start,
 			     uint64_t end)
 {
-	uint64_t limit = align_up(end, ENA_PCI_BAR_WIN_GRAN) - 1;
-	uint32_t base16 = (uint32_t)((start >> 16) | 0x1u);
-	uint32_t limit16 = (uint32_t)((limit >> 16) | 0x1u);
-	uint32_t cmd;
+	uint64_t s, e, base, limit;
+	uint32_t base16, limit16, cmd;
 
-	if (ena_pci_bridge_win_covers(io, br, start, end))
+	bridge_win_decode(io, br, &s, &e);
+	if (s <= start && e >= end)
 		return;
+
+	/* Widen over anything already open. The c7a chain bridges
+	 * carry a firmware prefetch range (0x1a2000000 and up on
+	 * launch 1), and a plain overwrite would cut it off for
+	 * devices below the bridge. Keep both ranges. The reset
+	 * default decodes as [0, 1 MiB): treat it as closed, like
+	 * the memory window decode. [Ticket 43fddb4065] */
+	base = start;
+	limit = align_up(end, ENA_PCI_BAR_WIN_GRAN) - 1;
+	if (e != 0 && !(s == 0 && e <= ENA_PCI_BAR_WIN_GRAN)) {
+		if (s < base)
+			base = s;
+		if (e > limit + 1)
+			limit = e - 1;
+	}
+
+	base16 = (uint32_t)((base >> 16) | 0x1u);
+	limit16 = (uint32_t)((limit >> 16) | 0x1u);
 
 	io->write32(io->ctx, br->bus, br->dev, br->func,
 		    ENA_BRIDGE_REG_PREF_BASE,
 		    (base16 & 0xFFFFu) | ((limit16 & 0xFFFFu) << 16));
 	io->write32(io->ctx, br->bus, br->dev, br->func,
-		    ENA_BRIDGE_REG_PREF_BASE_HI, (uint32_t)(start >> 32));
+		    ENA_BRIDGE_REG_PREF_BASE_HI, (uint32_t)(base >> 32));
 	io->write32(io->ctx, br->bus, br->dev, br->func,
 		    ENA_BRIDGE_REG_PREF_LIMIT_HI, (uint32_t)(limit >> 32));
 
@@ -880,6 +974,19 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 		nchain = ena_pci_bridge_chain(
 		    &io, 1, b->bus, chain,
 		    (int)(sizeof(chain) / sizeof(chain[0])));
+	if (nchain < 0) {
+		/* The c7a root port above the ENA fabric is not in
+		 * the ECAM view, so the walk from the root cannot
+		 * reach it. Build the chain upstream from the device
+		 * bus instead. [Ticket 43fddb4065] */
+		nchain = ena_pci_bridge_chain_up(
+		    &io, 0, ena_pci_ecam_max_bus(), b->bus, chain,
+		    (int)(sizeof(chain) / sizeof(chain[0])));
+		if (nchain > 0)
+			ena_info("bar assign: upstream chain to bus %u "
+				 "holds %u bridge(s)",
+				 (unsigned)b->bus, (unsigned)nchain);
+	}
 	if (nchain < 0) {
 		ena_warn("bar assign: no bridge chain to bus %u",
 			 (unsigned)b->bus);

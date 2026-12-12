@@ -126,6 +126,20 @@ int ena_pci_bridge_chain(const struct ena_pci_cfg_io *io, uint8_t root_bus,
 			 int max);
 
 /*
+ * Find the bridge chain above target_bus by walking upstream: take
+ * the bridge whose secondary equals the current bus, then repeat on
+ * that bridge's primary, until no bridge claims the bus. Use it
+ * when ena_pci_bridge_chain() fails because the fabric hides its
+ * root-port hop above the visible view, the c7a case. Scan buses
+ * first_bus..last_bus. Fill chain root-first. Return the chain
+ * length, or -1 when no bridge claims target_bus.
+ * [Ticket 43fddb4065]
+ */
+int ena_pci_bridge_chain_up(const struct ena_pci_cfg_io *io, uint8_t first_bus,
+			    uint8_t last_bus, uint8_t target_bus,
+			    struct ena_pci_bdf *chain, int max);
+
+/*
  * Return 1 when the bridge prefetchable memory window already
  * covers [start, end), else 0. The check decodes the 64-bit prefetch
  * base and limit registers, and the 32-bit form when the base
@@ -138,9 +152,10 @@ int ena_pci_bridge_win_covers(const struct ena_pci_cfg_io *io,
 /*
  * Program the bridge prefetchable memory window to cover
  * [start, end) with the 64-bit form, and set the Memory Space
- * Enable command bit. Leave the window registers alone when they
- * already cover the range. start must be 1 MiB aligned and the
- * window end rounds up to a 1 MiB limit.
+ * Enable command bit. Widen over any range already open, so a
+ * firmware range below the bridge keeps decoding. Leave the window
+ * registers alone when they already cover the range. start must be
+ * 1 MiB aligned and the window end rounds up to a 1 MiB limit.
  */
 void ena_pci_bridge_open_win(const struct ena_pci_cfg_io *io,
 			     const struct ena_pci_bdf *br, uint64_t start,
