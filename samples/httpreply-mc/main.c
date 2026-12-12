@@ -143,8 +143,22 @@ const char *ena_offload_caps_snapshot(void);
  * when the fd table grows. [Ticket 68b37524bb]
  */
 #define MC_PENDING_WORDS ((MAX_TRACKED_FDS + 31) / 32)
+/* Level-1 summary words for the queued-output bitmap. */
+#define MC_SUMMARY_WORDS ((MC_PENDING_WORDS + 31) / 32)
 
 #define MC_STATS_INTERVAL 20000UL
+
+/*
+ * Loop-phase profiling switch for the poll-cost profile. It adds
+ * about six clock reads per worker-loop iteration, so it is tied to
+ * the console-stats diagnostic build, not to the measurement build.
+ * [Ticket 42c8bd1c99]
+ */
+#if CONFIG_APPHTTPREPLYMC_CONSOLE_STATS
+#define MC_LOOP_PROF 1
+#else
+#define MC_LOOP_PROF 0
+#endif
 
 static const char http_response[] =
     "HTTP/1.1 200 OK\r\n"
@@ -191,11 +205,33 @@ struct worker_ctx {
 	char *recv_buf;
 	uint32_t *resp_pending;
 	uint32_t *out_pending; /* bitmap: fd has queued or partial output */
+	uint32_t out_summary[MC_SUMMARY_WORDS]; /* words with set bits */
 	struct mc_conn *conns;
 	struct tfb_resp_pool pool;
 	struct tfb_resp *pool_slots;
 	unsigned long req_count;
 	unsigned long byte_count;
+#if CONFIG_APPHTTPREPLYMC_CONSOLE_STATS
+	/*
+	 * Loop-phase accounting for the low-concurrency profile. The
+	 * heartbeat prints the share of loop time per phase plus a
+	 * histogram of no-work iteration gaps. [Ticket 42c8bd1c99]
+	 */
+	struct {
+		uint64_t iters;
+		uint64_t t_drive;
+		uint64_t t_epoll;
+		uint64_t t_events;
+		uint64_t t_retry;
+		uint64_t t_workflag;
+		uint64_t t_sleepacct;
+		uint64_t last_iter_end;
+		uint64_t gap_le10;
+		uint64_t gap_le50;
+		uint64_t gap_le200;
+		uint64_t gap_gt200;
+	} prof;
+#endif
 };
 
 static struct worker_ctx mc_workers[MC_MAX_WORKERS];
@@ -210,12 +246,20 @@ static int mc_nworkers;
  */
 static inline void mc_out_bit_set(struct worker_ctx *w, int fd)
 {
-	w->out_pending[fd >> 5] |= (uint32_t)1 << (fd & 31);
+	uint32_t *wp = &w->out_pending[fd >> 5];
+
+	if (*wp == 0)
+		w->out_summary[fd >> 10] |= (uint32_t)1 << ((fd >> 5) & 31);
+	*wp |= (uint32_t)1 << (fd & 31);
 }
 
 static inline void mc_out_bit_clear(struct worker_ctx *w, int fd)
 {
-	w->out_pending[fd >> 5] &= ~((uint32_t)1 << (fd & 31));
+	uint32_t *wp = &w->out_pending[fd >> 5];
+
+	*wp &= ~((uint32_t)1 << (fd & 31));
+	if (*wp == 0)
+		w->out_summary[fd >> 10] &= ~((uint32_t)1 << ((fd >> 5) & 31));
 }
 
 static inline void mc_out_update(struct worker_ctx *w, int fd)
@@ -919,15 +963,44 @@ static unsigned int mc_count_memp_free(void *head)
  * Drive the local core network stack: receive packets from dedicated
  * RX queue and process local stack timers.
  */
+static unsigned int prof_pct(uint64_t part, uint64_t total)
+{
+	return total ? (unsigned int)((part * 100 + total / 2) / total) : 0;
+}
+
+/*
+ * Drive the local core network stack: receive packets from dedicated
+ * RX queue and process local stack timers.
+ */
 static void drive_core_stack(int core_id)
 {
 	static __nsec last_hb[MC_MAX_WORKERS];
 	static unsigned long poll_cnt[MC_MAX_WORKERS];
+#if MC_LOOP_PROF
+	static uint64_t prof_win_iters[MC_MAX_WORKERS];
+	static uint64_t prof_win_iters_ns[MC_MAX_WORKERS];
+	static uint64_t prof_gap[MC_MAX_WORKERS][4];
+#endif
 	__nsec now = ukplat_monotonic_clock();
 
 	poll_cnt[core_id]++;
 	if (now - last_hb[core_id] >= ukarch_time_sec_to_nsec(2)) {
 		last_hb[core_id] = now;
+#if MC_LOOP_PROF
+		{
+			struct worker_ctx *pw = &mc_workers[core_id];
+
+			prof_win_iters[core_id] = pw->prof.iters;
+			prof_win_iters_ns[core_id] =
+			    pw->prof.t_drive + pw->prof.t_epoll +
+			    pw->prof.t_events + pw->prof.t_retry +
+			    pw->prof.t_workflag + pw->prof.t_sleepacct;
+			prof_gap[core_id][0] = pw->prof.gap_le10;
+			prof_gap[core_id][1] = pw->prof.gap_le50;
+			prof_gap[core_id][2] = pw->prof.gap_le200;
+			prof_gap[core_id][3] = pw->prof.gap_gt200;
+		}
+#endif
 
 		/*
 		 * MSI-X safety net: while the device is armed but no MSI
@@ -1056,6 +1129,51 @@ static void drive_core_stack(int core_id)
 				}
 			}
 		}
+/*
+ * Loop-phase share for the 2 s heartbeat. Percent of accounted
+ * loop time per phase, plus the no-work iteration-gap
+ * histogram since the last print. [Ticket 42c8bd1c99]
+ */
+#if MC_LOOP_PROF
+		printf("httpreply-mc: core %d loopprof iters=%lu "
+		       "drive=%u%% epoll=%u%% events=%u%% retry=%u%% "
+		       "work=%u%% sleep=%u%% gaps <=10/50/200/>200us "
+		       "%lu/%lu/%lu/%lu\n",
+		       core_id, (unsigned long)prof_win_iters[core_id],
+		       prof_pct(mc_workers[core_id].prof.t_drive,
+				prof_win_iters_ns[core_id]),
+		       prof_pct(mc_workers[core_id].prof.t_epoll,
+				prof_win_iters_ns[core_id]),
+		       prof_pct(mc_workers[core_id].prof.t_events,
+				prof_win_iters_ns[core_id]),
+		       prof_pct(mc_workers[core_id].prof.t_retry,
+				prof_win_iters_ns[core_id]),
+		       prof_pct(mc_workers[core_id].prof.t_workflag,
+				prof_win_iters_ns[core_id]),
+		       prof_pct(mc_workers[core_id].prof.t_sleepacct,
+				prof_win_iters_ns[core_id]),
+		       (unsigned long)prof_gap[core_id][0],
+		       (unsigned long)prof_gap[core_id][1],
+		       (unsigned long)prof_gap[core_id][2],
+		       (unsigned long)prof_gap[core_id][3]);
+		{
+			int ci;
+
+			mc_workers[core_id].prof.iters = 0;
+			mc_workers[core_id].prof.t_drive = 0;
+			mc_workers[core_id].prof.t_epoll = 0;
+			mc_workers[core_id].prof.t_events = 0;
+			mc_workers[core_id].prof.t_retry = 0;
+			mc_workers[core_id].prof.t_workflag = 0;
+			mc_workers[core_id].prof.t_sleepacct = 0;
+			mc_workers[core_id].prof.gap_le10 = 0;
+			mc_workers[core_id].prof.gap_le50 = 0;
+			mc_workers[core_id].prof.gap_le200 = 0;
+			mc_workers[core_id].prof.gap_gt200 = 0;
+			for (ci = 0; ci < 4; ci++)
+				prof_gap[core_id][ci] = 0;
+		}
+#endif
 #endif
 	}
 	uknetdev_poll_rxqueue((uint16_t)core_id);
@@ -1655,6 +1773,53 @@ static int mc_core_has_pcb(void)
 }
 
 /*
+ * Retry the queued output owed on one fd. Split out of the worker
+ * loop scan so both scan variants share it. Return true when the
+ * retry did socket work. [Ticket 42c8bd1c99]
+ */
+static bool mc_retry_fd(struct worker_ctx *w, int fd2)
+{
+	int rc;
+
+	if (w->resp_pending[fd2] > 0) {
+		rc = send_pending_response(w, fd2, EPOLLIN | EPOLLRDHUP);
+		if (rc < 0) {
+			drop_connection(w, fd2);
+		} else {
+			/*
+			 * The response fully went out. The EPOLLIN
+			 * guard above skips reads while a response
+			 * is pending, and the event for data that
+			 * arrived meanwhile may not repeat. Drain
+			 * the socket now. [Ticket 1152cbcaca]
+			 */
+			if (rc == 0 && handle_readable(w, fd2) < 0)
+				drop_connection(w, fd2);
+			return true;
+		}
+	} else if (w->conns[fd2].q.head != NULL) {
+		/* A composed response is queued but the socket was
+		 * full. Retry it, then close or drain as the
+		 * request asked. [Ticket e1e4844702]
+		 */
+		rc = send_conn_responses(w, fd2);
+		if (rc < 0) {
+			drop_connection(w, fd2);
+		} else {
+			if (rc == 0 && w->conns[fd2].close_after)
+				drop_connection(w, fd2);
+			else if (rc == 0 && handle_readable(w, fd2) < 0)
+				drop_connection(w, fd2);
+			return true;
+		}
+	} else {
+		/* Stale bit: nothing is owed on this fd. */
+		mc_out_bit_clear(w, fd2);
+	}
+	return false;
+}
+
+/*
  * Run-to-completion worker engine. Bound to a single dedicated core
  * and its assigned hardware queue pair.
  */
@@ -1722,10 +1887,45 @@ static __noreturn void run_to_completion_worker(int core_id)
 	for (;;) {
 		int work;
 		uint64_t sleep_ns;
+#if MC_LOOP_PROF
+		uint64_t tp = ukplat_monotonic_clock();
+#endif
+
+#if MC_LOOP_PROF
+		w->prof.iters++;
+		if (w->prof.last_iter_end) {
+			uint64_t gap = tp - w->prof.last_iter_end;
+
+			if (gap <= 10000)
+				w->prof.gap_le10++;
+			else if (gap <= 50000)
+				w->prof.gap_le50++;
+			else if (gap <= 200000)
+				w->prof.gap_le200++;
+			else
+				w->prof.gap_gt200++;
+		}
+#endif
 
 		drive_core_stack(core_id);
+#if MC_LOOP_PROF
+		{
+			uint64_t t = ukplat_monotonic_clock();
+
+			w->prof.t_drive += t - tp;
+			tp = t;
+		}
+#endif
 
 		n = epoll_wait(w->epoll_fd, events, MAX_EVENTS, 0);
+#if MC_LOOP_PROF
+		{
+			uint64_t t = ukplat_monotonic_clock();
+
+			w->prof.t_epoll += t - tp;
+			tp = t;
+		}
+#endif
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
@@ -1796,6 +1996,14 @@ static __noreturn void run_to_completion_worker(int core_id)
 					drop_connection(w, fd);
 			}
 		}
+#if MC_LOOP_PROF
+		{
+			uint64_t t = ukplat_monotonic_clock();
+
+			w->prof.t_events += t - tp;
+			tp = t;
+		}
+#endif
 
 		/*
 		 * Idle backoff. This iteration found work if an epoll
@@ -1814,6 +2022,33 @@ static __noreturn void run_to_completion_worker(int core_id)
 		 * fd table size. [Ticket 68b37524bb]
 		 */
 		{
+#if CONFIG_APPHTTPREPLYMC_RETRY_SUMMARY
+			/*
+			 * Two-level scan. With the summary an empty
+			 * queue costs MC_SUMMARY_WORDS loads, not the
+			 * whole fd bitmap. [Ticket 42c8bd1c99]
+			 */
+			uint32_t si;
+
+			for (si = 0; si < MC_SUMMARY_WORDS; si++) {
+				uint32_t s = w->out_summary[si];
+
+				while (s) {
+					uint32_t wi =
+					    si * 32 + __builtin_ctz(s);
+					uint32_t bits = w->out_pending[wi];
+
+					s &= s - 1;
+					while (bits) {
+						int fd2 = (int)wi * 32 +
+							  __builtin_ctz(bits);
+
+						bits &= bits - 1;
+						work |= mc_retry_fd(w, fd2);
+					}
+				}
+			}
+#else
 			uint32_t wi;
 
 			for (wi = 0; wi < MC_PENDING_WORDS; wi++) {
@@ -1822,71 +2057,21 @@ static __noreturn void run_to_completion_worker(int core_id)
 				while (bits) {
 					int fd2 =
 					    (int)wi * 32 + __builtin_ctz(bits);
-					int rc;
 
 					bits &= bits - 1;
-					if (w->resp_pending[fd2] > 0) {
-						rc = send_pending_response(
-						    w, fd2,
-						    EPOLLIN | EPOLLRDHUP);
-						if (rc < 0) {
-							drop_connection(w, fd2);
-						} else {
-							work = true;
-							/*
-							 * The response fully
-							 * went out. The
-							 * EPOLLIN guard above
-							 * skips reads while a
-							 * response is
-							 * pending, and the
-							 * event for data that
-							 * arrived meanwhile
-							 * may not repeat.
-							 * Drain the socket
-							 * now. [Ticket
-							 * 1152cbcaca]
-							 */
-							if (rc == 0 &&
-							    handle_readable(
-								w, fd2) < 0)
-								drop_connection(
-								    w, fd2);
-						}
-					} else if (w->conns[fd2].q.head !=
-						   NULL) {
-						/* A composed response is
-						 * queued but the socket was
-						 * full. Retry it, then close
-						 * or drain as the request
-						 * asked. [Ticket e1e4844702]
-						 */
-						rc =
-						    send_conn_responses(w, fd2);
-						if (rc < 0) {
-							drop_connection(w, fd2);
-						} else {
-							work = true;
-							if (rc == 0 &&
-							    w->conns[fd2]
-								.close_after)
-								drop_connection(
-								    w, fd2);
-							else if (
-							    rc == 0 &&
-							    handle_readable(
-								w, fd2) < 0)
-								drop_connection(
-								    w, fd2);
-						}
-					} else {
-						/* Stale bit: nothing is
-						 * owed on this fd. */
-						mc_out_bit_clear(w, fd2);
-					}
+					work |= mc_retry_fd(w, fd2);
 				}
 			}
+#endif
 		}
+#if MC_LOOP_PROF
+		{
+			uint64_t t = ukplat_monotonic_clock();
+
+			w->prof.t_retry += t - tp;
+			tp = t;
+		}
+#endif
 
 		/*
 		 * Keep the active (busy) backoff regime while this
@@ -1910,9 +2095,24 @@ static __noreturn void run_to_completion_worker(int core_id)
 		}
 
 		sleep_ns = ib_tick(&ib, ukplat_monotonic_clock(), work);
+#if MC_LOOP_PROF
+		{
+			uint64_t t = ukplat_monotonic_clock();
 
-		if (sleep_ns)
+			w->prof.t_workflag += t - tp;
+			tp = t;
+		}
+#endif
+
+		if (sleep_ns) {
 			mc_idle_sleep(core_id, sleep_ns);
+#if MC_LOOP_PROF
+			w->prof.t_sleepacct += ukplat_monotonic_clock() - tp;
+#endif
+		}
+#if MC_LOOP_PROF
+		w->prof.last_iter_end = ukplat_monotonic_clock();
+#endif
 	}
 }
 

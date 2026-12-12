@@ -55,6 +55,19 @@ config APPHTTPREPLYMC_CONSOLE_STATS
 	  for latency benchmarks. Turn it on only for bring-up and
 	  debugging.
 
+config APPHTTPREPLYMC_RETRY_SUMMARY
+	bool "Two-level bitmap for the queued-output retry scan"
+	depends on APPHTTPREPLYMC
+	default y
+	help
+	  Keep a second-level bitmap over the words of the queued
+	  output bitmap. The worker loop scans it once per iteration.
+	  Without the summary the scan reads every word of the fd
+	  bitmap: 256 words at an 8192-entry fd table. With the
+	  summary an empty scan reads 8 words. The local c=16 profile
+	  charged the plain scan 10-11 percent of loop time.
+	  [Ticket 42c8bd1c99]
+
 config APPHTTPREPLYMC_TSO_PROBE
 	bool "Send GSO TCPv4 probe frames through the ENA TX path"
 	depends on APPHTTPREPLYMC
