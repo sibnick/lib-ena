@@ -26,8 +26,10 @@
 #include "ena.h"
 #include "ena_pci_bar.h"
 
-/* Bridge registers, PCI type-1 header. */
-#define ENA_BRIDGE_REG_BUS_NUMS 0x18u  /* primary|secondary|subordinate */
+/* Bridge registers, PCI type-1 header. Bus numbers at 0x18:
+ * byte 0 primary, byte 1 secondary, byte 2 subordinate,
+ * byte 3 latency timer. [Ticket 43fddb4065] */
+#define ENA_BRIDGE_REG_BUS_NUMS 0x18u
 #define ENA_BRIDGE_REG_PREF_BASE 0x24u /* prefetch base|limit halves */
 #define ENA_BRIDGE_REG_PREF_BASE_HI 0x28u
 #define ENA_BRIDGE_REG_PREF_LIMIT_HI 0x2Cu
@@ -243,8 +245,14 @@ static int chain_walk(const struct ena_pci_cfg_io *io, uint8_t bus,
 
 			buses = io->read32(io->ctx, bus, dev, func,
 					   ENA_BRIDGE_REG_BUS_NUMS);
-			sec = (buses >> 16) & 0xFFu;
-			sub = (buses >> 24) & 0xFFu;
+			/* Little-endian dword: secondary sits at byte
+			 * 1, subordinate at byte 2. An earlier shift
+			 * read the subordinate byte and the latency
+			 * timer byte, so every real bridge decoded
+			 * as subordinate 0 and the walk found no
+			 * chain. [Ticket 43fddb4065] */
+			sec = (buses >> 8) & 0xFFu;
+			sub = (buses >> 16) & 0xFFu;
 			if (sec == 0 || sub == 0 || sec > sub)
 				continue;
 			if (sec > target || target > sub)

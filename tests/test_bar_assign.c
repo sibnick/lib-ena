@@ -178,6 +178,17 @@ static void fab_reset(void)
 	memset(&g_fab, 0, sizeof(g_fab));
 }
 
+/* Write the bridge bus-number register the way firmware writes it:
+ * byte 0 primary, byte 1 secondary, byte 2 subordinate, byte 3
+ * latency timer. An earlier mock encoded these one byte high, the
+ * same wrong byte order as the first walk, so the host tests hid the
+ * decode defect. [Ticket 43fddb4065] */
+static void fab_set_buses(struct mfn *f, uint8_t prim, uint8_t sec, uint8_t sub)
+{
+	f->regs[0x18 / 4] =
+	    (uint32_t)prim | ((uint32_t)sec << 8) | ((uint32_t)sub << 16);
+}
+
 /*
  * The c7a-shaped fabric from reports/ecam_c7a_probe3_binding: a host
  * on bus 0, a bridge chain 01:00.0 -> 02:00.0 -> 03:00.x, and the
@@ -194,15 +205,14 @@ static struct mfn *fab_build_c7a(void)
 	fab_add(0, 0, 0, 0x8086, 0x1237, 0); /* host, no BARs */
 
 	f = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
-	f->regs[0x18 / 4] = 0x2A020100u; /* primary 1, sec 2, sub 42 */
+	fab_set_buses(f, 1, 2, 42); /* primary 1, sec 2, sub 42 */
 	f = fab_add(2, 0, 0, 0x1D0F, 0x0200, 1);
-	f->regs[0x18 / 4] = 0x2A030200u; /* primary 2, sec 3, sub 42 */
+	fab_set_buses(f, 2, 3, 42); /* primary 2, sec 3, sub 42 */
 
 	for (i = 0; i < 8; i++) {
 		f = fab_add(3, 0, (uint8_t)i, 0x1D0F, 0x0200, 1);
 		f->multifn = (i == 0);
-		f->regs[0x18 / 4] =
-		    (uint32_t)(0x2Au << 24) | ((uint32_t)(36 + i) << 16) | 1u;
+		fab_set_buses(f, 3, (uint8_t)(36 + i), 42);
 	}
 
 	ena = fab_add(39, 0, 0, 0x1D0F, 0xEC20, 0);
@@ -395,6 +405,69 @@ static void test_bridge_chain(void)
 	printf("[PASS] test_bridge_chain passed\n");
 }
 
+/*
+ * Regression for [Ticket 43fddb4065]. The first walk decoded the
+ * bus-number dword one byte high, so it took the subordinate from
+ * the latency timer byte. Firmware leaves that byte at a nonzero
+ * timer or at zero; both made the walk skip every bridge on the
+ * c7a, and the console showed "no bridge chain to bus 39". Build
+ * the register exactly as firmware writes it, timer byte included,
+ * and check the walk again.
+ */
+static void test_bridge_chain_hw_bytes(void)
+{
+	struct mfn *f;
+	struct ena_pci_bdf chain[8];
+	int n;
+
+	fab_reset();
+	fab_add(0, 0, 0, 0x8086, 0x1237, 0);
+
+	f = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(f, 0, 2, 42);
+	f->regs[0x18 / 4] |= 0x16u << 24; /* secondary latency timer */
+	f = fab_add(2, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(f, 2, 3, 42);
+	f->regs[0x18 / 4] |= 0x16u << 24;
+	f = fab_add(3, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(f, 3, 39, 39);
+
+	n = ena_pci_bridge_chain(&fab_io, 1, 39, chain, 8);
+	assert(n == 3);
+	assert(chain[0].bus == 1 && chain[1].bus == 2 && chain[2].bus == 3);
+	printf("[PASS] test_bridge_chain_hw_bytes passed\n");
+}
+
+/*
+ * A fabric deeper than the flat c7a mock: a six-level chain of
+ * root-port and switch ports above the ENA bus. The walk must
+ * recurse through every level and stop at the bridge whose
+ * secondary is the target. [Ticket 43fddb4065]
+ */
+static void test_bridge_chain_deep(void)
+{
+	struct mfn *f;
+	struct ena_pci_bdf chain[8];
+	int n, i;
+	uint8_t bus;
+
+	fab_reset();
+	fab_add(0, 0, 0, 0x8086, 0x1237, 0);
+	for (bus = 1; bus <= 6; bus++) {
+		f = fab_add(bus, 0, 0, 0x1D0F, 0x0200, 1);
+		fab_set_buses(f, bus, (uint8_t)(bus + 1), 39);
+	}
+	f = fab_add(7, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(f, 7, 39, 39);
+	fab_add(39, 0, 0, 0x1D0F, 0xEC20, 0);
+
+	n = ena_pci_bridge_chain(&fab_io, 1, 39, chain, 8);
+	assert(n == 7);
+	for (i = 0; i < 7; i++)
+		assert(chain[i].bus == (uint8_t)(1 + i));
+	printf("[PASS] test_bridge_chain_deep passed\n");
+}
+
 static void test_bridge_window(void)
 {
 	struct mfn *br;
@@ -403,7 +476,7 @@ static void test_bridge_window(void)
 
 	fab_reset();
 	br = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
-	br->regs[0x18 / 4] = 0x2A020100u;
+	fab_set_buses(br, 1, 2, 42);
 
 	/* Nothing covers an unset window. */
 	assert(ena_pci_bridge_win_covers(&fab_io, &b, 0xB0000000ULL,
@@ -569,6 +642,8 @@ int main(void)
 	test_aperture_c7a_hole();
 	test_mem_top();
 	test_bridge_chain();
+	test_bridge_chain_hw_bytes();
+	test_bridge_chain_deep();
 	test_bridge_window();
 	test_bar_place();
 	test_pipeline_c7a();
