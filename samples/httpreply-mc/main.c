@@ -79,6 +79,13 @@ const char *ena_pci_ecam_diag_snapshot(void);
 const char *ena_pci_bar_assign_snapshot(void);
 
 /*
+ * Bridge-tree forensic snapshot ("pci: brtree ..."). It lives in
+ * lib-ena (src/ena_pci_bar.c). Same gate, same reason.
+ * [Ticket 43fddb4065]
+ */
+const char *ena_pci_bridge_tree_snapshot(void);
+
+/*
  * Offload caps snapshot ("offload: tx_caps=..."). It lives in
  * lib-ena (src/ena_init.c). Same gate, same reason.
  * [Ticket 50409718fd]
@@ -2185,6 +2192,9 @@ int main(int argc, char **argv)
 	if (*ena_pci_bar_assign_snapshot())
 		printf("httpreply-mc: [DIAGNOSTIC] %s\n",
 		       ena_pci_bar_assign_snapshot());
+	if (*ena_pci_bridge_tree_snapshot())
+		printf("httpreply-mc: [DIAGNOSTIC] %s\n",
+		       ena_pci_bridge_tree_snapshot());
 	if (*ena_offload_caps_snapshot())
 		printf("httpreply-mc: [DIAGNOSTIC] %s\n",
 		       ena_offload_caps_snapshot());

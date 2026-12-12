@@ -26,11 +26,14 @@
 #include "ena.h"
 #include "ena_pci_bar.h"
 
-/* Bridge registers, PCI type-1 header. */
-#define ENA_BRIDGE_REG_BUS_NUMS 0x18u  /* primary|secondary|subordinate */
+/* Bridge registers, PCI type-1 header. Bus numbers at 0x18:
+ * byte 0 primary, byte 1 secondary, byte 2 subordinate,
+ * byte 3 latency timer. [Ticket 43fddb4065] */
+#define ENA_BRIDGE_REG_BUS_NUMS 0x18u
 #define ENA_BRIDGE_REG_PREF_BASE 0x24u /* prefetch base|limit halves */
 #define ENA_BRIDGE_REG_PREF_BASE_HI 0x28u
 #define ENA_BRIDGE_REG_PREF_LIMIT_HI 0x2Cu
+#define ENA_BRIDGE_REG_MEM_BASE 0x20u /* memory base|limit halves */
 
 /* Device registers, PCI type-0 header. */
 #define ENA_DEV_REG_BAR0 0x10u
@@ -243,8 +246,14 @@ static int chain_walk(const struct ena_pci_cfg_io *io, uint8_t bus,
 
 			buses = io->read32(io->ctx, bus, dev, func,
 					   ENA_BRIDGE_REG_BUS_NUMS);
-			sec = (buses >> 16) & 0xFFu;
-			sub = (buses >> 24) & 0xFFu;
+			/* Little-endian dword: secondary sits at byte
+			 * 1, subordinate at byte 2. An earlier shift
+			 * read the subordinate byte and the latency
+			 * timer byte, so every real bridge decoded
+			 * as subordinate 0 and the walk found no
+			 * chain. [Ticket 43fddb4065] */
+			sec = (buses >> 8) & 0xFFu;
+			sub = (buses >> 16) & 0xFFu;
 			if (sec == 0 || sub == 0 || sec > sub)
 				continue;
 			if (sec > target || target > sub)
@@ -273,6 +282,83 @@ int ena_pci_bridge_chain(const struct ena_pci_cfg_io *io, uint8_t root_bus,
 	return chain_walk(io, root_bus, target_bus, chain, max, 0);
 }
 
+/*
+ * Find the bridge chain above a bus by walking upstream from it.
+ * The launch-1 forensic line proved the c7a fabric hides one hop:
+ * the ENA sits on bus 39 behind bridges 38, 37, and 36, but no
+ * visible bridge names secondary 36. The parent of bus 36 is a root
+ * port the ECAM view does not hold, so a walk that starts at the
+ * root and follows secondary and subordinate ranges can never reach
+ * the fabric. The upstream walk needs no root: take the bridge with
+ * secondary equal to the device bus, then the bridge with secondary
+ * equal to that bridge's primary, and stop when no bridge claims
+ * that bus. Return the chain root-first, or -1 when no bridge
+ * claims the target. [Ticket 43fddb4065]
+ */
+int ena_pci_bridge_chain_up(const struct ena_pci_cfg_io *io, uint8_t first_bus,
+			    uint8_t last_bus, uint8_t target,
+			    struct ena_pci_bdf *chain, int max)
+{
+	struct ena_pci_bdf found[ENA_PCI_BAR_MAX_HOPS + 1];
+	uint8_t pris[ENA_PCI_BAR_MAX_HOPS + 1];
+	uint8_t cur = target;
+	int n = 0, i;
+
+	if (!io || !chain || max <= 0)
+		return -1;
+
+	while (n < max && n <= ENA_PCI_BAR_MAX_HOPS) {
+		uint8_t bus, dev, func, nfunc;
+		int hit = 0;
+
+		for (bus = first_bus; bus <= last_bus && !hit; bus++) {
+			for (dev = 0; dev < 32 && !hit; dev++) {
+				uint32_t htype;
+
+				if (!bridge_present(io, bus, dev, 0, &htype))
+					continue;
+				nfunc = (htype & 0x80u) ? 8 : 1;
+
+				for (func = 0; func < nfunc; func++) {
+					uint32_t buses, pri, sec;
+					struct ena_pci_bdf br = {bus, dev,
+								 func};
+
+					if (func > 0 &&
+					    !bridge_present(io, bus, dev, func,
+							    &htype))
+						continue;
+					buses =
+					    io->read32(io->ctx, bus, dev, func,
+						       ENA_BRIDGE_REG_BUS_NUMS);
+					pri = buses & 0xFFu;
+					sec = (buses >> 8) & 0xFFu;
+					if (sec != cur || sec == 0 ||
+					    pri == sec)
+						continue;
+					found[n] = br;
+					pris[n] = pri;
+					hit = 1;
+					break;
+				}
+			}
+			if (bus == last_bus)
+				break; /* last_bus is uint8_t; stop before wrap
+					*/
+		}
+		if (!hit)
+			break;
+		cur = pris[n];
+		n++;
+	}
+
+	if (n == 0)
+		return -1;
+	for (i = 0; i < n; i++)
+		chain[i] = found[n - 1 - i];
+	return n;
+}
+
 /* Decode one bridge prefetch window. end is exclusive. */
 static void bridge_win_decode(const struct ena_pci_cfg_io *io,
 			      const struct ena_pci_bdf *br, uint64_t *start,
@@ -298,6 +384,38 @@ static void bridge_win_decode(const struct ena_pci_cfg_io *io,
 	*end = e + 1;
 }
 
+/* Decode one bridge memory (non-prefetchable) window at 0x20. The
+ * halves hold address bits 31:20, so the window is 32-bit and
+ * decodes at the 1 MiB bridge granularity. end is exclusive. A
+ * window with base above limit decodes nothing. [Ticket 43fddb4065] */
+static void bridge_mem_win_decode(const struct ena_pci_cfg_io *io,
+				  const struct ena_pci_bdf *br, uint64_t *start,
+				  uint64_t *end)
+{
+	/* Spec layout, matching Linux pci_setup_bridge_mmio(): the
+	 * base half sits at bits 15:4, the limit half at bits 31:20,
+	 * both holding address bits 31:20. An earlier read took the
+	 * limit from bits 27:16, four bits low, and the matching
+	 * write then landed the limit nibble in reserved bits.
+	 * [Ticket 43fddb4065] */
+	uint32_t bl = io->read32(io->ctx, br->bus, br->dev, br->func,
+				 ENA_BRIDGE_REG_MEM_BASE);
+	uint32_t base12 = (bl >> 4) & 0xFFFu;
+	uint32_t limit12 = (bl >> 20) & 0xFFFu;
+
+	/* Base above limit is closed. Base and limit both zero is
+	 * the reset default: no firmware leaves a real window
+	 * there, and treating it as open would widen the new
+	 * window down to address 0. */
+	if (base12 > limit12 || (base12 == 0 && limit12 == 0)) {
+		*start = 0;
+		*end = 0;
+		return;
+	}
+	*start = (uint64_t)base12 << 20;
+	*end = ((uint64_t)limit12 << 20) + ENA_PCI_BAR_WIN_GRAN;
+}
+
 int ena_pci_bridge_win_covers(const struct ena_pci_cfg_io *io,
 			      const struct ena_pci_bdf *br, uint64_t start,
 			      uint64_t end)
@@ -312,19 +430,36 @@ void ena_pci_bridge_open_win(const struct ena_pci_cfg_io *io,
 			     const struct ena_pci_bdf *br, uint64_t start,
 			     uint64_t end)
 {
-	uint64_t limit = align_up(end, ENA_PCI_BAR_WIN_GRAN) - 1;
-	uint32_t base16 = (uint32_t)((start >> 16) | 0x1u);
-	uint32_t limit16 = (uint32_t)((limit >> 16) | 0x1u);
-	uint32_t cmd;
+	uint64_t s, e, base, limit;
+	uint32_t base16, limit16, cmd;
 
-	if (ena_pci_bridge_win_covers(io, br, start, end))
+	bridge_win_decode(io, br, &s, &e);
+	if (s <= start && e >= end)
 		return;
+
+	/* Widen over anything already open. The c7a chain bridges
+	 * carry a firmware prefetch range (0x1a2000000 and up on
+	 * launch 1), and a plain overwrite would cut it off for
+	 * devices below the bridge. Keep both ranges. The reset
+	 * default decodes as [0, 1 MiB): treat it as closed, like
+	 * the memory window decode. [Ticket 43fddb4065] */
+	base = start;
+	limit = align_up(end, ENA_PCI_BAR_WIN_GRAN) - 1;
+	if (e != 0 && !(s == 0 && e <= ENA_PCI_BAR_WIN_GRAN)) {
+		if (s < base)
+			base = s;
+		if (e > limit + 1)
+			limit = e - 1;
+	}
+
+	base16 = (uint32_t)((base >> 16) | 0x1u);
+	limit16 = (uint32_t)((limit >> 16) | 0x1u);
 
 	io->write32(io->ctx, br->bus, br->dev, br->func,
 		    ENA_BRIDGE_REG_PREF_BASE,
 		    (base16 & 0xFFFFu) | ((limit16 & 0xFFFFu) << 16));
 	io->write32(io->ctx, br->bus, br->dev, br->func,
-		    ENA_BRIDGE_REG_PREF_BASE_HI, (uint32_t)(start >> 32));
+		    ENA_BRIDGE_REG_PREF_BASE_HI, (uint32_t)(base >> 32));
 	io->write32(io->ctx, br->bus, br->dev, br->func,
 		    ENA_BRIDGE_REG_PREF_LIMIT_HI, (uint32_t)(limit >> 32));
 
@@ -332,6 +467,74 @@ void ena_pci_bridge_open_win(const struct ena_pci_cfg_io *io,
 			 ENA_DEV_REG_COMMAND);
 	io->write32(io->ctx, br->bus, br->dev, br->func, ENA_DEV_REG_COMMAND,
 		    cmd | ENA_PCI_CMD_MEM);
+}
+
+int ena_pci_bridge_mem_win_covers(const struct ena_pci_cfg_io *io,
+				  const struct ena_pci_bdf *br, uint64_t start,
+				  uint64_t end)
+{
+	uint64_t s, e;
+
+	bridge_mem_win_decode(io, br, &s, &e);
+	return (s <= start && e >= end);
+}
+
+int ena_pci_bridge_mem_win_open(const struct ena_pci_cfg_io *io,
+				const struct ena_pci_bdf *br, uint64_t start,
+				uint64_t end)
+{
+	uint64_t s, e, base, limit;
+	uint32_t cmd, val, base12, limit12;
+
+	bridge_mem_win_decode(io, br, &s, &e);
+	if (s <= start && e >= end)
+		return 1;
+
+	/* Widen over anything already open. The aperture must
+	 * decode, and a range firmware left for a device below the
+	 * bridge must keep decoding. start is 1 MiB aligned; the
+	 * limit rounds up to a 1 MiB bound, capped at the top of
+	 * the 32-bit window this register holds. */
+	base = start;
+	limit = align_up(end, ENA_PCI_BAR_WIN_GRAN) - 1;
+	if (e != 0) {
+		if (s < base)
+			base = s;
+		if (e > limit + 1)
+			limit = e - 1;
+	}
+	if (limit >= ENA_PCI_BAR_4G)
+		limit = ENA_PCI_BAR_4G - 1;
+
+	base12 = (uint32_t)((base >> 20) & 0xFFFu);
+	limit12 = (uint32_t)((limit >> 20) & 0xFFFu);
+	val = (base12 << 4) | (limit12 << 20);
+	io->write32(io->ctx, br->bus, br->dev, br->func,
+		    ENA_BRIDGE_REG_MEM_BASE, val);
+
+	cmd = io->read32(io->ctx, br->bus, br->dev, br->func,
+			 ENA_DEV_REG_COMMAND);
+	io->write32(io->ctx, br->bus, br->dev, br->func, ENA_DEV_REG_COMMAND,
+		    cmd | ENA_PCI_CMD_MEM);
+
+	if (ena_pci_bridge_mem_win_covers(io, br, start, end))
+		return 1;
+
+	/* The read back says the dword write did not take. Retry
+	 * byte-wise over the same field: base12 at bits 15:4,
+	 * limit12 at bits 31:20, one byte lane at a time. Return
+	 * the final coverage state. [Ticket 43fddb4065] */
+	if (!io->write8)
+		return 0;
+	io->write8(io->ctx, br->bus, br->dev, br->func, ENA_BRIDGE_REG_MEM_BASE,
+		   (uint8_t)(base12 << 4));
+	io->write8(io->ctx, br->bus, br->dev, br->func,
+		   ENA_BRIDGE_REG_MEM_BASE + 1u, (uint8_t)(base12 >> 4));
+	io->write8(io->ctx, br->bus, br->dev, br->func,
+		   ENA_BRIDGE_REG_MEM_BASE + 2u, (uint8_t)(limit12 << 4));
+	io->write8(io->ctx, br->bus, br->dev, br->func,
+		   ENA_BRIDGE_REG_MEM_BASE + 3u, (uint8_t)(limit12 >> 4));
+	return ena_pci_bridge_mem_win_covers(io, br, start, end);
 }
 
 uint64_t ena_pci_bar_place_span(const uint64_t size[6])
@@ -403,6 +606,7 @@ int ena_pci_bar_place(const struct ena_pci_cfg_io *io,
 
 #ifdef __Unikraft__
 
+#include <stdarg.h>
 #include <stdio.h>
 
 #include <uk/plat/common/bootinfo.h>
@@ -417,6 +621,7 @@ int ena_pci_bar_place(const struct ena_pci_cfg_io *io,
 
 /* ECAM region table helpers, src/ena_pci_ecam.c. */
 uint8_t ena_pci_ecam_root_bus(void);
+uint8_t ena_pci_ecam_max_bus(void);
 int ena_pci_ecam_window_spans(struct ena_mem_range *out, int max);
 
 static uint32_t glue_read32(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
@@ -431,6 +636,18 @@ static void glue_write32(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
 {
 	(void)ctx;
 	ena_pci_conf_write32(bus, dev, func, reg, val);
+}
+static uint8_t glue_read8(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
+			  uint32_t reg)
+{
+	(void)ctx;
+	return ena_pci_conf_read8(bus, dev, func, reg);
+}
+static void glue_write8(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
+			uint32_t reg, uint8_t val)
+{
+	(void)ctx;
+	ena_pci_conf_write8(bus, dev, func, reg, val);
 }
 
 /* Verdict line. The boot print and the probe-halt re-print share
@@ -447,6 +664,152 @@ static void bar_fail(const char *reason)
 	snprintf(s_bar_line, sizeof(s_bar_line), "pci: bar assign failed: %s",
 		 reason);
 	ena_err("%s", s_bar_line);
+}
+
+/*
+ * Bridge-tree forensic line. [Ticket 43fddb4065] The launch-3
+ * console proved the chain walk can fail with no view of the fabric
+ * behind it. This line lists every bridge the ECAM view holds: its
+ * secondary and subordinate buses, and its non-prefetchable memory
+ * window. The chain bridges come first, then the rest in scan
+ * order. The boot print and the probe-halt re-print share it, like
+ * the bar-assign verdict.
+ */
+#define ENA_BTREE_MAX 32
+static char s_btree_line[384];
+static int s_btree_done;
+
+const char *ena_pci_bridge_tree_snapshot(void)
+{
+	return s_btree_line;
+}
+
+/* Append one formatted piece to the forensic buffer. */
+static void btree_append(char **p, int *room, const char *fmt, ...)
+{
+	va_list ap;
+	int len;
+
+	if (*room < 2)
+		return;
+	va_start(ap, fmt);
+	len = vsnprintf(*p, (size_t)*room, fmt, ap);
+	va_end(ap);
+	if (len < 0)
+		return;
+	if (len >= *room)
+		len = *room - 1;
+	*p += len;
+	*room -= len;
+}
+
+/* One bridge record: "bb:dd.f>sec-sub mbase-mlim", 1 MiB units. */
+static void btree_record(const struct ena_pci_cfg_io *io, char **p, int *room,
+			 const struct ena_pci_bdf *br)
+{
+	uint32_t buses = io->read32(io->ctx, br->bus, br->dev, br->func,
+				    ENA_BRIDGE_REG_BUS_NUMS);
+	uint64_t ms, me;
+
+	bridge_mem_win_decode(io, br, &ms, &me);
+	btree_append(p, room, " %02x:%02x.%u>%02x-%02x m%03x-%03x",
+		     (unsigned)br->bus, (unsigned)br->dev, (unsigned)br->func,
+		     (unsigned)((buses >> 8) & 0xFFu),
+		     (unsigned)((buses >> 16) & 0xFFu), (unsigned)(ms >> 20),
+		     me ? (unsigned)((me - 1) >> 20) : 0u);
+}
+
+/*
+ * Walk every bus the ECAM view covers, print one detail line per
+ * bridge, and build the compact forensic line. Run after the chain
+ * bridges get their windows, so the record shows the programmed
+ * state. Printed once per boot.
+ */
+static void bar_dump_bridge_tree(const struct ena_pci_cfg_io *io,
+				 const struct ena_pci_bdf *chain, int nchain,
+				 uint8_t target)
+{
+	struct ena_pci_bdf found[ENA_BTREE_MAX];
+	char *p = s_btree_line;
+	int room = (int)sizeof(s_btree_line);
+	uint8_t max_bus, bus, dev, func, nfunc;
+	int i, j, nfound = 0, total = 0, dup;
+
+	if (s_btree_done)
+		return;
+	s_btree_done = 1;
+
+	max_bus = ena_pci_ecam_max_bus();
+	for (bus = 1; bus <= max_bus; bus++) {
+		for (dev = 0; dev < 32; dev++) {
+			uint32_t htype;
+
+			if (!bridge_present(io, bus, dev, 0, &htype))
+				continue;
+			nfunc = (htype & 0x80u) ? 8 : 1;
+
+			for (func = 0; func < nfunc; func++) {
+				uint32_t buses;
+				struct ena_pci_bdf br = {bus, dev, func};
+				uint64_t ms, me, pw_s, pw_e;
+
+				if (func > 0 &&
+				    !bridge_present(io, bus, dev, func, &htype))
+					continue;
+				buses = io->read32(io->ctx, bus, dev, func,
+						   ENA_BRIDGE_REG_BUS_NUMS);
+				bridge_mem_win_decode(io, &br, &ms, &me);
+				bridge_win_decode(io, &br, &pw_s, &pw_e);
+				ena_info(
+				    "bar assign: br %02x:%02x.%u pri=%u "
+				    "sec=%u sub=%u mem=0x%lx-0x%lx "
+				    "pref=0x%lx-0x%lx",
+				    (unsigned)bus, (unsigned)dev,
+				    (unsigned)func, (unsigned)(buses & 0xFFu),
+				    (unsigned)((buses >> 8) & 0xFFu),
+				    (unsigned)((buses >> 16) & 0xFFu),
+				    (unsigned long)ms,
+				    me ? (unsigned long)(me - 1) : 0UL,
+				    (unsigned long)pw_s,
+				    pw_e ? (unsigned long)(pw_e - 1) : 0UL);
+				if (nfound < ENA_BTREE_MAX)
+					found[nfound++] = br;
+				total++;
+			}
+		}
+		if (bus == max_bus)
+			break; /* max_bus is uint8_t; stop before wrap */
+	}
+
+	btree_append(&p, &room, "pci: brtree n=%d tgt=%02x path:", total,
+		     (unsigned)target);
+	if (nchain > 0) {
+		btree_append(&p, &room, "%02x", (unsigned)chain[0].bus);
+		for (i = 0; i < nchain; i++) {
+			uint32_t buses =
+			    io->read32(io->ctx, chain[i].bus, chain[i].dev,
+				       chain[i].func, ENA_BRIDGE_REG_BUS_NUMS);
+			btree_append(&p, &room, ">%02x",
+				     (unsigned)((buses >> 8) & 0xFFu));
+		}
+	} else {
+		btree_append(&p, &room, "none");
+	}
+
+	/* Chain bridges first: they carry the programmed windows. */
+	for (i = 0; i < nchain; i++)
+		btree_record(io, &p, &room, &chain[i]);
+	for (j = 0; j < nfound; j++) {
+		dup = 0;
+		for (i = 0; i < nchain; i++)
+			if (found[j].bus == chain[i].bus &&
+			    found[j].dev == chain[i].dev &&
+			    found[j].func == chain[i].func)
+				dup = 1;
+		if (!dup)
+			btree_record(io, &p, &room, &found[j]);
+	}
+	ena_info("%s", s_btree_line);
 }
 
 /* Collect the RAM-backed boot memory map into the occupied table.
@@ -570,10 +933,12 @@ static int collect_avoids(const struct ena_pci_cfg_io *io,
 int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 {
 	static struct ena_mem_range occ[ENA_BAR_AVOID_MAX];
-	const struct ena_pci_cfg_io io = {glue_read32, glue_write32, NULL};
+	const struct ena_pci_cfg_io io = {glue_read32, glue_write32, NULL,
+					  glue_read8, glue_write8};
 	uint64_t size[6] = {0}, addr[6] = {0};
 	struct ena_pci_bdf chain[8];
 	int nchain = -1, nocc, i, placed, want64 = 1, have = 0;
+	int mem_ok = 0, mem_try = 0;
 	uint64_t total = 0, ap = 0, ap_size, align = 0, top_ram;
 	uint8_t root;
 
@@ -651,6 +1016,19 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 		    &io, 1, b->bus, chain,
 		    (int)(sizeof(chain) / sizeof(chain[0])));
 	if (nchain < 0) {
+		/* The c7a root port above the ENA fabric is not in
+		 * the ECAM view, so the walk from the root cannot
+		 * reach it. Build the chain upstream from the device
+		 * bus instead. [Ticket 43fddb4065] */
+		nchain = ena_pci_bridge_chain_up(
+		    &io, 0, ena_pci_ecam_max_bus(), b->bus, chain,
+		    (int)(sizeof(chain) / sizeof(chain[0])));
+		if (nchain > 0)
+			ena_info("bar assign: upstream chain to bus %u "
+				 "holds %u bridge(s)",
+				 (unsigned)b->bus, (unsigned)nchain);
+	}
+	if (nchain < 0) {
 		ena_warn("bar assign: no bridge chain to bus %u",
 			 (unsigned)b->bus);
 	} else {
@@ -662,8 +1040,27 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 				 (unsigned long)ap_size);
 			ena_pci_bridge_open_win(&io, &chain[i], ap,
 						ap + ap_size);
+			if (ap + ap_size <= ENA_PCI_BAR_4G) {
+				/* The 32-bit BARs are not
+				 * prefetchable. They route only
+				 * through the memory window, so
+				 * open it too. [Ticket 43fddb4065] */
+				mem_try++;
+				if (ena_pci_bridge_mem_win_open(
+					&io, &chain[i], ap, ap + ap_size))
+					mem_ok++;
+				else
+					ena_warn("bar assign: bridge "
+						 "%02x:%02x.%u mem window "
+						 "write did not take",
+						 (unsigned)chain[i].bus,
+						 (unsigned)chain[i].dev,
+						 (unsigned)chain[i].func);
+			}
 		}
 	}
+	bar_dump_bridge_tree(&io, nchain > 0 ? chain : NULL,
+			     nchain > 0 ? nchain : 0, b->bus);
 
 	/* 4. Write the BARs and verify the readback. */
 	placed = ena_pci_bar_place(&io, b, ap, ap_size, size, addr);
@@ -703,6 +1100,17 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 				break;
 			p += len;
 			room -= len;
+		}
+		/* Window programming verdict, ring-safe: memwin=ok/n
+		 * counts the chain bridges whose memory window read
+		 * back covering. [Ticket 43fddb4065] */
+		if (mem_try > 0 && room > 2) {
+			len = snprintf(p, (size_t)room, " memwin=%d/%d", mem_ok,
+				       mem_try);
+			if (len > 0 && len < room) {
+				p += len;
+				room -= len;
+			}
 		}
 		ena_info("%s", s_bar_line);
 	}

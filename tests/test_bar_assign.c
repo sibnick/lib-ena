@@ -51,6 +51,9 @@ struct mfn {
 struct mock_fabric {
 	struct mfn fn[MOCK_MAX_FN];
 	uint64_t reads, writes, bar_writes;
+	int mem_win_byte_only; /* Drop dword writes to 0x20, take byte
+				* writes: byte-only window model for
+				* the fallback path. [Ticket 43fddb4065] */
 };
 
 static struct mock_fabric g_fab;
@@ -156,6 +159,8 @@ static void fab_write(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
 	reg &= ~3u;
 	if (reg == 0x00 || reg == 0x0C)
 		return;
+	if (g_fab.mem_win_byte_only && reg == 0x20)
+		return; /* Byte-only model drops the dword write. */
 	if (reg >= 0x10 && reg <= 0x24 && f->hdr_type == 0) {
 		g_fab.bar_writes++;
 		f->bar_st[(int)((reg - 0x10u) / 4u)] = val;
@@ -164,7 +169,36 @@ static void fab_write(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
 	f->regs[reg / 4u] = val;
 }
 
-static const struct ena_pci_cfg_io fab_io = {fab_read, fab_write, NULL};
+/* Byte lanes of the same register file. [Ticket 43fddb4065] */
+static uint8_t fab_read8(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
+			 uint32_t reg)
+{
+	uint32_t d = fab_read(ctx, bus, dev, func, reg & ~3u);
+
+	return (uint8_t)(d >> ((reg & 3u) * 8u));
+}
+
+static void fab_write8(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
+		       uint32_t reg, uint8_t val)
+{
+	struct mfn *f;
+	uint32_t d, mask;
+
+	(void)ctx;
+	f = fab_find(bus, dev, func);
+	if (!f)
+		return;
+	g_fab.writes++;
+	if (reg >= 0x10 && reg < 0x24 && f->hdr_type == 0)
+		return; /* BAR bytes are not modelled. */
+	d = f->regs[(reg & ~3u) / 4u];
+	mask = 0xFFu << ((reg & 3u) * 8u);
+	f->regs[(reg & ~3u) / 4u] =
+	    (d & ~mask) | ((uint32_t)val << ((reg & 3u) * 8u));
+}
+
+static const struct ena_pci_cfg_io fab_io = {fab_read, fab_write, NULL,
+					     fab_read8, fab_write8};
 
 static struct ena_pci_bdf fab_bdf(uint8_t bus, uint8_t dev, uint8_t func)
 {
@@ -176,6 +210,17 @@ static struct ena_pci_bdf fab_bdf(uint8_t bus, uint8_t dev, uint8_t func)
 static void fab_reset(void)
 {
 	memset(&g_fab, 0, sizeof(g_fab));
+}
+
+/* Write the bridge bus-number register the way firmware writes it:
+ * byte 0 primary, byte 1 secondary, byte 2 subordinate, byte 3
+ * latency timer. An earlier mock encoded these one byte high, the
+ * same wrong byte order as the first walk, so the host tests hid the
+ * decode defect. [Ticket 43fddb4065] */
+static void fab_set_buses(struct mfn *f, uint8_t prim, uint8_t sec, uint8_t sub)
+{
+	f->regs[0x18 / 4] =
+	    (uint32_t)prim | ((uint32_t)sec << 8) | ((uint32_t)sub << 16);
 }
 
 /*
@@ -194,15 +239,14 @@ static struct mfn *fab_build_c7a(void)
 	fab_add(0, 0, 0, 0x8086, 0x1237, 0); /* host, no BARs */
 
 	f = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
-	f->regs[0x18 / 4] = 0x2A020100u; /* primary 1, sec 2, sub 42 */
+	fab_set_buses(f, 1, 2, 42); /* primary 1, sec 2, sub 42 */
 	f = fab_add(2, 0, 0, 0x1D0F, 0x0200, 1);
-	f->regs[0x18 / 4] = 0x2A030200u; /* primary 2, sec 3, sub 42 */
+	fab_set_buses(f, 2, 3, 42); /* primary 2, sec 3, sub 42 */
 
 	for (i = 0; i < 8; i++) {
 		f = fab_add(3, 0, (uint8_t)i, 0x1D0F, 0x0200, 1);
 		f->multifn = (i == 0);
-		f->regs[0x18 / 4] =
-		    (uint32_t)(0x2Au << 24) | ((uint32_t)(36 + i) << 16) | 1u;
+		fab_set_buses(f, 3, (uint8_t)(36 + i), 42);
 	}
 
 	ena = fab_add(39, 0, 0, 0x1D0F, 0xEC20, 0);
@@ -395,6 +439,69 @@ static void test_bridge_chain(void)
 	printf("[PASS] test_bridge_chain passed\n");
 }
 
+/*
+ * Regression for [Ticket 43fddb4065]. The first walk decoded the
+ * bus-number dword one byte high, so it took the subordinate from
+ * the latency timer byte. Firmware leaves that byte at a nonzero
+ * timer or at zero; both made the walk skip every bridge on the
+ * c7a, and the console showed "no bridge chain to bus 39". Build
+ * the register exactly as firmware writes it, timer byte included,
+ * and check the walk again.
+ */
+static void test_bridge_chain_hw_bytes(void)
+{
+	struct mfn *f;
+	struct ena_pci_bdf chain[8];
+	int n;
+
+	fab_reset();
+	fab_add(0, 0, 0, 0x8086, 0x1237, 0);
+
+	f = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(f, 0, 2, 42);
+	f->regs[0x18 / 4] |= 0x16u << 24; /* secondary latency timer */
+	f = fab_add(2, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(f, 2, 3, 42);
+	f->regs[0x18 / 4] |= 0x16u << 24;
+	f = fab_add(3, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(f, 3, 39, 39);
+
+	n = ena_pci_bridge_chain(&fab_io, 1, 39, chain, 8);
+	assert(n == 3);
+	assert(chain[0].bus == 1 && chain[1].bus == 2 && chain[2].bus == 3);
+	printf("[PASS] test_bridge_chain_hw_bytes passed\n");
+}
+
+/*
+ * A fabric deeper than the flat c7a mock: a six-level chain of
+ * root-port and switch ports above the ENA bus. The walk must
+ * recurse through every level and stop at the bridge whose
+ * secondary is the target. [Ticket 43fddb4065]
+ */
+static void test_bridge_chain_deep(void)
+{
+	struct mfn *f;
+	struct ena_pci_bdf chain[8];
+	int n, i;
+	uint8_t bus;
+
+	fab_reset();
+	fab_add(0, 0, 0, 0x8086, 0x1237, 0);
+	for (bus = 1; bus <= 6; bus++) {
+		f = fab_add(bus, 0, 0, 0x1D0F, 0x0200, 1);
+		fab_set_buses(f, bus, (uint8_t)(bus + 1), 39);
+	}
+	f = fab_add(7, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(f, 7, 39, 39);
+	fab_add(39, 0, 0, 0x1D0F, 0xEC20, 0);
+
+	n = ena_pci_bridge_chain(&fab_io, 1, 39, chain, 8);
+	assert(n == 7);
+	for (i = 0; i < 7; i++)
+		assert(chain[i].bus == (uint8_t)(1 + i));
+	printf("[PASS] test_bridge_chain_deep passed\n");
+}
+
 static void test_bridge_window(void)
 {
 	struct mfn *br;
@@ -403,7 +510,7 @@ static void test_bridge_window(void)
 
 	fab_reset();
 	br = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
-	br->regs[0x18 / 4] = 0x2A020100u;
+	fab_set_buses(br, 1, 2, 42);
 
 	/* Nothing covers an unset window. */
 	assert(ena_pci_bridge_win_covers(&fab_io, &b, 0xB0000000ULL,
@@ -420,20 +527,198 @@ static void test_bridge_window(void)
 	assert(ena_pci_bridge_win_covers(&fab_io, &b, 0xB0400000ULL,
 					 0xB0800000ULL) == 0);
 
-	/* Program a window above 4 GiB: the upper halves carry the
-	 * address, and the limit rounds up to 1 MiB. */
+	/* Program a second window above 4 GiB: the opener widens over
+	 * the first range, the upper halves carry the high address
+	 * bits, and the limit rounds up to 1 MiB. The 16-bit halves
+	 * hold bits 31:16 of each end, so the low halves look like
+	 * the first window's base and the second window's
+	 * 0x...42BF end. [Ticket 43fddb4065] */
 	ena_pci_bridge_open_win(&fab_io, &b, 0x142800000ULL, 0x142B40000ULL);
-	assert(br->regs[0x24 / 4] == (0x4281u | (0x42BFu << 16)));
-	assert(br->regs[0x28 / 4] == 1);
+	assert(br->regs[0x24 / 4] == (0xB001u | (0x42BFu << 16)));
+	assert(br->regs[0x28 / 4] == 0);
 	assert(br->regs[0x2C / 4] == 1);
 	assert(ena_pci_bridge_win_covers(&fab_io, &b, 0x142800000ULL,
 					 0x142B40000ULL) == 1);
+	assert(ena_pci_bridge_win_covers(&fab_io, &b, 0xB0000000ULL,
+					 0xB0400000ULL) == 1);
 
 	/* An already-covered window takes no writes. */
 	w_before = g_fab.writes;
 	ena_pci_bridge_open_win(&fab_io, &b, 0x142800000ULL, 0x142B40000ULL);
 	assert(g_fab.writes == w_before);
+
+	/* Widening: a firmware prefetch range below the bridge
+	 * keeps decoding when the aperture is added. [Ticket
+	 * 43fddb4065] */
+	fab_reset();
+	(void)fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(fab_find(1, 0, 0), 1, 39, 39);
+	ena_pci_bridge_open_win(&fab_io, &b, 0x1A2000000ULL, 0x1A6000000ULL);
+	ena_pci_bridge_open_win(&fab_io, &b, 0xBBE00000ULL, 0xBBF00000ULL);
+	assert(ena_pci_bridge_win_covers(&fab_io, &b, 0xBBE00000ULL,
+					 0xBBF00000ULL) == 1);
+	assert(ena_pci_bridge_win_covers(&fab_io, &b, 0x1A2000000ULL,
+					 0x1A6000000ULL) == 1);
 	printf("[PASS] test_bridge_window passed\n");
+}
+
+/*
+ * The hidden-hop fabric of the launch-1 c7a. [Ticket 43fddb4065]
+ * The ENA sits on bus 39 behind bridges 38, 37, and 36, but no
+ * visible bridge names secondary 36: the root port above the fabric
+ * is not in the ECAM view. A walk from the root can never reach the
+ * fabric, so the upstream walk must build the chain from the device
+ * bus.
+ */
+static void test_bridge_chain_up(void)
+{
+	struct mfn *f;
+	struct ena_pci_bdf chain[8];
+	uint64_t ap = 0xBBE00000ULL, ap_size = 0x100000ULL;
+	int n, i;
+
+	fab_reset();
+	(void)fab_add(0, 0, 0, 0x8086, 0x1237, 0);
+	f = fab_add(0, 1, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(f, 0, 1, 35);
+	for (i = 1; i <= 3; i++) {
+		f = fab_add((uint8_t)i, 0, 0, 0x1D0F, 0x0200, 1);
+		fab_set_buses(f, (uint8_t)i, (uint8_t)(i + 1), 35);
+	}
+	/* Multi-function slot: the walk reaches func 7 only when
+	 * func 0 carries the multifunction bit. */
+	(void)fab_add(3, 2, 0, 0x1D0F, 0x0200, 0x01);
+	(void)fab_add(3, 2, 7, 0x1D0F, 0x0200, 0x01);
+	fab_find(3, 2, 0)->multifn = 1;
+	fab_set_buses(fab_find(3, 2, 7), 3, 27, 27);
+	(void)fab_add(39, 0, 0, 0x1D0F, 0xEC20, 0);
+	/* Fabric B: nothing visible claims secondary 36. */
+	f = fab_add(36, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(f, 36, 37, 42);
+	f = fab_add(37, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(f, 37, 38, 42);
+	f = fab_add(38, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(f, 38, 39, 39);
+
+	/* The forward walk still misses the fabric, as on launch 1
+	 * and launch 3. */
+	assert(ena_pci_bridge_chain(&fab_io, 0, 39, chain, 8) == -1);
+
+	n = ena_pci_bridge_chain_up(&fab_io, 0, 42, 39, chain, 8);
+	assert(n == 3);
+	assert(chain[0].bus == 36 && chain[0].dev == 0 && chain[0].func == 0);
+	assert(chain[1].bus == 37);
+	assert(chain[2].bus == 38);
+
+	/* A visible fabric yields the same chain from both ends. */
+	n = ena_pci_bridge_chain_up(&fab_io, 0, 42, 27, chain, 8);
+	assert(n == 4);
+	assert(chain[0].bus == 0 && chain[0].dev == 1);
+	assert(chain[1].bus == 1);
+	assert(chain[2].bus == 2);
+	assert(chain[3].bus == 3 && chain[3].dev == 2 && chain[3].func == 7);
+
+	/* No bridge claims bus 41: no chain. */
+	assert(ena_pci_bridge_chain_up(&fab_io, 0, 42, 41, chain, 8) == -1);
+
+	/* Both windows open across the upstream chain, so the
+	 * aperture decodes to the device. */
+	n = ena_pci_bridge_chain_up(&fab_io, 0, 42, 39, chain, 8);
+	for (i = 0; i < n; i++) {
+		ena_pci_bridge_open_win(&fab_io, &chain[i], ap, ap + ap_size);
+		ena_pci_bridge_mem_win_open(&fab_io, &chain[i], ap,
+					    ap + ap_size);
+	}
+	for (i = 0; i < n; i++) {
+		assert(ena_pci_bridge_win_covers(&fab_io, &chain[i], ap,
+						 ap + ap_size) == 1);
+		assert(ena_pci_bridge_mem_win_covers(&fab_io, &chain[i], ap,
+						     ap + ap_size) == 1);
+	}
+	printf("[PASS] test_bridge_chain_up passed\n");
+}
+
+/*
+ * The non-prefetchable memory window at 0x20. The launch-3 aperture
+ * is 32-bit and the ENA BAR0/BAR1 are not prefetchable, so they
+ * route only through this window. The first opener programmed the
+ * prefetch window alone, which leaves MMIO unrouted.
+ * [Ticket 43fddb4065]
+ */
+static void test_bridge_mem_window(void)
+{
+	struct mfn *br;
+	struct ena_pci_bdf b = fab_bdf(1, 0, 0);
+	uint64_t w_before;
+
+	fab_reset();
+	br = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(br, 1, 39, 39);
+
+	/* A zeroed window covers the launch-3 aperture not at all. */
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBE00000ULL,
+					     0xBBF00000ULL) == 0);
+
+	/* Program the aperture: base half at bits 15:4, limit half
+	 * at bits 31:20, and Memory Space Enable. [Ticket
+	 * 43fddb4065] */
+	ena_pci_bridge_mem_win_open(&fab_io, &b, 0xBBE00000ULL, 0xBBF00000ULL);
+	assert(br->regs[0x20 / 4] == ((0xBBEu << 4) | (0xBBEu << 20)));
+	assert((br->regs[0x04 / 4] & 0x2u) != 0);
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBE00000ULL,
+					     0xBBF00000ULL) == 1);
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBF00000ULL,
+					     0xBC000000ULL) == 0);
+
+	/* Re-opening a covered window writes nothing. */
+	w_before = g_fab.writes;
+	ena_pci_bridge_mem_win_open(&fab_io, &b, 0xBBE00000ULL, 0xBBF00000ULL);
+	assert(g_fab.writes == w_before);
+
+	/* Widening: a range firmware left open keeps decoding. */
+	fab_reset();
+	br = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(br, 1, 39, 39);
+	br->regs[0x20 / 4] = (0xC00u << 4) | (0xC02u << 20);
+	ena_pci_bridge_mem_win_open(&fab_io, &b, 0xBBE00000ULL, 0xBBF00000ULL);
+	assert(br->regs[0x20 / 4] == ((0xBBEu << 4) | (0xC02u << 20)));
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBE00000ULL,
+					     0xBBF00000ULL) == 1);
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xC0200000ULL,
+					     0xC0300000ULL) == 1);
+
+	/* A disabled window (base above limit) decodes nothing. */
+	br->regs[0x20 / 4] = (0x001u << 4) | (0x000u << 20);
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0, 0x1000) == 0);
+
+	/* Byte-only window model: dword writes to 0x20 are
+	 * dropped, byte writes decode. The opener verifies the
+	 * dword, retries bytes, and reports success. [Ticket
+	 * 43fddb4065] */
+	fab_reset();
+	br = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(br, 1, 39, 39);
+	g_fab.mem_win_byte_only = 1;
+	assert(ena_pci_bridge_mem_win_open(&fab_io, &b, 0xBBE00000ULL,
+					   0xBBF00000ULL) == 1);
+	assert(br->regs[0x20 / 4] == ((0xBBEu << 4) | (0xBBEu << 20)));
+
+	/* Without byte access the same drop shows as a failure,
+	 * not a silent no-op. */
+	fab_reset();
+	(void)fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(fab_find(1, 0, 0), 1, 39, 39);
+	g_fab.mem_win_byte_only = 1;
+	{
+		static const struct ena_pci_cfg_io no8 = {fab_read, fab_write,
+							  NULL, NULL, NULL};
+
+		assert(ena_pci_bridge_mem_win_open(&no8, &b, 0xBBE00000ULL,
+						   0xBBF00000ULL) == 0);
+	}
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBE00000ULL,
+					     0xBBF00000ULL) == 0);
+	printf("[PASS] test_bridge_mem_window passed\n");
 }
 
 static void test_bar_place(void)
@@ -532,8 +817,11 @@ static void test_pipeline_c7a(void)
 
 	nchain = ena_pci_bridge_chain(&fab_io, 1, 39, chain, 8);
 	assert(nchain == 3);
-	for (i = 0; i < nchain; i++)
+	for (i = 0; i < nchain; i++) {
 		ena_pci_bridge_open_win(&fab_io, &chain[i], ap, ap + ap_size);
+		ena_pci_bridge_mem_win_open(&fab_io, &chain[i], ap,
+					    ap + ap_size);
+	}
 
 	placed = ena_pci_bar_place(&fab_io, &b, ap, ap_size, size, addr);
 	assert(placed == 4);
@@ -545,12 +833,16 @@ static void test_pipeline_c7a(void)
 		assert(ena_pci_bar_get(&fab_io, &b, (uint32_t)(0x10 + i * 4)) ==
 		       addr[i]);
 	}
-	/* All three chain bridges decode the aperture. */
+	/* All three chain bridges decode the aperture in both memory
+	 * windows: prefetch, and non-prefetchable for the 32-bit
+	 * BARs. [Ticket 43fddb4065] */
 	for (i = 0; i < nchain; i++) {
 		struct ena_pci_bdf br = chain[i];
 
 		assert(ena_pci_bridge_win_covers(&fab_io, &br, ap,
 						 ap + ap_size) == 1);
+		assert(ena_pci_bridge_mem_win_covers(&fab_io, &br, ap,
+						     ap + ap_size) == 1);
 	}
 	/* BAR2's type bits survived the write. */
 	assert(fab_read(NULL, 39, 0, 0, 0x18) ==
@@ -569,7 +861,11 @@ int main(void)
 	test_aperture_c7a_hole();
 	test_mem_top();
 	test_bridge_chain();
+	test_bridge_chain_hw_bytes();
+	test_bridge_chain_deep();
 	test_bridge_window();
+	test_bridge_mem_window();
+	test_bridge_chain_up();
 	test_bar_place();
 	test_pipeline_c7a();
 	printf("=== All BAR assign tests passed ===\n");
