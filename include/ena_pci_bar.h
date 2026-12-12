@@ -147,6 +147,28 @@ void ena_pci_bridge_open_win(const struct ena_pci_cfg_io *io,
 			     uint64_t end);
 
 /*
+ * Return 1 when the bridge non-prefetchable memory window at 0x20
+ * already covers [start, end), else 0. A disabled window (base
+ * above limit) covers nothing. [Ticket 43fddb4065]
+ */
+int ena_pci_bridge_mem_win_covers(const struct ena_pci_cfg_io *io,
+				  const struct ena_pci_bdf *br, uint64_t start,
+				  uint64_t end);
+
+/*
+ * Program the bridge non-prefetchable memory window to cover
+ * [start, end), widening over any range already open, and set the
+ * Memory Space Enable command bit. Leave the registers alone when
+ * the window already covers the range. A non-prefetchable BAR
+ * routes only through this window, so every ancestor bridge of a
+ * 32-bit aperture needs it. start is 1 MiB aligned; the window is
+ * 32-bit, 1 MiB granular. [Ticket 43fddb4065]
+ */
+void ena_pci_bridge_mem_win_open(const struct ena_pci_cfg_io *io,
+				 const struct ena_pci_bdf *br, uint64_t start,
+				 uint64_t end);
+
+/*
  * Place, write, and verify all present BARs of one device inside
  * [aperture, aperture + ap_size). Walk the sizes table; skip IO
  * BARs, unimplemented BARs (size 0), and the high half of a 64-bit

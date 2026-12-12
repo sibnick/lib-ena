@@ -509,6 +509,60 @@ static void test_bridge_window(void)
 	printf("[PASS] test_bridge_window passed\n");
 }
 
+/*
+ * The non-prefetchable memory window at 0x20. The launch-3 aperture
+ * is 32-bit and the ENA BAR0/BAR1 are not prefetchable, so they
+ * route only through this window. The first opener programmed the
+ * prefetch window alone, which leaves MMIO unrouted.
+ * [Ticket 43fddb4065]
+ */
+static void test_bridge_mem_window(void)
+{
+	struct mfn *br;
+	struct ena_pci_bdf b = fab_bdf(1, 0, 0);
+	uint64_t w_before;
+
+	fab_reset();
+	br = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(br, 1, 39, 39);
+
+	/* A zeroed window covers the launch-3 aperture not at all. */
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBE00000ULL,
+					     0xBBF00000ULL) == 0);
+
+	/* Program the aperture: 1 MiB base and limit halves, and
+	 * Memory Space Enable. */
+	ena_pci_bridge_mem_win_open(&fab_io, &b, 0xBBE00000ULL, 0xBBF00000ULL);
+	assert(br->regs[0x20 / 4] == ((0xBBEu << 4) | (0xBBEu << 16)));
+	assert((br->regs[0x04 / 4] & 0x2u) != 0);
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBE00000ULL,
+					     0xBBF00000ULL) == 1);
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBF00000ULL,
+					     0xBC000000ULL) == 0);
+
+	/* Re-opening a covered window writes nothing. */
+	w_before = g_fab.writes;
+	ena_pci_bridge_mem_win_open(&fab_io, &b, 0xBBE00000ULL, 0xBBF00000ULL);
+	assert(g_fab.writes == w_before);
+
+	/* Widening: a range firmware left open keeps decoding. */
+	fab_reset();
+	br = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(br, 1, 39, 39);
+	br->regs[0x20 / 4] = (0xC00u << 4) | (0xC02u << 16);
+	ena_pci_bridge_mem_win_open(&fab_io, &b, 0xBBE00000ULL, 0xBBF00000ULL);
+	assert(br->regs[0x20 / 4] == ((0xBBEu << 4) | (0xC02u << 16)));
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xBBE00000ULL,
+					     0xBBF00000ULL) == 1);
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0xC0200000ULL,
+					     0xC0300000ULL) == 1);
+
+	/* A disabled window (base above limit) decodes nothing. */
+	br->regs[0x20 / 4] = (0x001u << 4) | (0x000u << 16);
+	assert(ena_pci_bridge_mem_win_covers(&fab_io, &b, 0, 0x1000) == 0);
+	printf("[PASS] test_bridge_mem_window passed\n");
+}
+
 static void test_bar_place(void)
 {
 	struct mfn *ena = fab_build_c7a();
@@ -605,8 +659,11 @@ static void test_pipeline_c7a(void)
 
 	nchain = ena_pci_bridge_chain(&fab_io, 1, 39, chain, 8);
 	assert(nchain == 3);
-	for (i = 0; i < nchain; i++)
+	for (i = 0; i < nchain; i++) {
 		ena_pci_bridge_open_win(&fab_io, &chain[i], ap, ap + ap_size);
+		ena_pci_bridge_mem_win_open(&fab_io, &chain[i], ap,
+					    ap + ap_size);
+	}
 
 	placed = ena_pci_bar_place(&fab_io, &b, ap, ap_size, size, addr);
 	assert(placed == 4);
@@ -618,12 +675,16 @@ static void test_pipeline_c7a(void)
 		assert(ena_pci_bar_get(&fab_io, &b, (uint32_t)(0x10 + i * 4)) ==
 		       addr[i]);
 	}
-	/* All three chain bridges decode the aperture. */
+	/* All three chain bridges decode the aperture in both memory
+	 * windows: prefetch, and non-prefetchable for the 32-bit
+	 * BARs. [Ticket 43fddb4065] */
 	for (i = 0; i < nchain; i++) {
 		struct ena_pci_bdf br = chain[i];
 
 		assert(ena_pci_bridge_win_covers(&fab_io, &br, ap,
 						 ap + ap_size) == 1);
+		assert(ena_pci_bridge_mem_win_covers(&fab_io, &br, ap,
+						     ap + ap_size) == 1);
 	}
 	/* BAR2's type bits survived the write. */
 	assert(fab_read(NULL, 39, 0, 0, 0x18) ==
@@ -645,6 +706,7 @@ int main(void)
 	test_bridge_chain_hw_bytes();
 	test_bridge_chain_deep();
 	test_bridge_window();
+	test_bridge_mem_window();
 	test_bar_place();
 	test_pipeline_c7a();
 	printf("=== All BAR assign tests passed ===\n");

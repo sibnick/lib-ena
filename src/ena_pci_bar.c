@@ -307,6 +307,32 @@ static void bridge_win_decode(const struct ena_pci_cfg_io *io,
 	*end = e + 1;
 }
 
+/* Decode one bridge memory (non-prefetchable) window at 0x20. The
+ * halves hold address bits 31:20, so the window is 32-bit and
+ * decodes at the 1 MiB bridge granularity. end is exclusive. A
+ * window with base above limit decodes nothing. [Ticket 43fddb4065] */
+static void bridge_mem_win_decode(const struct ena_pci_cfg_io *io,
+				  const struct ena_pci_bdf *br, uint64_t *start,
+				  uint64_t *end)
+{
+	uint32_t bl = io->read32(io->ctx, br->bus, br->dev, br->func,
+				 ENA_BRIDGE_REG_MEM_BASE);
+	uint32_t base12 = (bl >> 4) & 0xFFFu;
+	uint32_t limit12 = (bl >> 16) & 0xFFFu;
+
+	/* Base above limit is closed. Base and limit both zero is
+	 * the reset default: no firmware leaves a real window
+	 * there, and treating it as open would widen the new
+	 * window down to address 0. */
+	if (base12 > limit12 || (base12 == 0 && limit12 == 0)) {
+		*start = 0;
+		*end = 0;
+		return;
+	}
+	*start = (uint64_t)base12 << 20;
+	*end = ((uint64_t)limit12 << 20) + ENA_PCI_BAR_WIN_GRAN;
+}
+
 int ena_pci_bridge_win_covers(const struct ena_pci_cfg_io *io,
 			      const struct ena_pci_bdf *br, uint64_t start,
 			      uint64_t end)
@@ -336,6 +362,53 @@ void ena_pci_bridge_open_win(const struct ena_pci_cfg_io *io,
 		    ENA_BRIDGE_REG_PREF_BASE_HI, (uint32_t)(start >> 32));
 	io->write32(io->ctx, br->bus, br->dev, br->func,
 		    ENA_BRIDGE_REG_PREF_LIMIT_HI, (uint32_t)(limit >> 32));
+
+	cmd = io->read32(io->ctx, br->bus, br->dev, br->func,
+			 ENA_DEV_REG_COMMAND);
+	io->write32(io->ctx, br->bus, br->dev, br->func, ENA_DEV_REG_COMMAND,
+		    cmd | ENA_PCI_CMD_MEM);
+}
+
+int ena_pci_bridge_mem_win_covers(const struct ena_pci_cfg_io *io,
+				  const struct ena_pci_bdf *br, uint64_t start,
+				  uint64_t end)
+{
+	uint64_t s, e;
+
+	bridge_mem_win_decode(io, br, &s, &e);
+	return (s <= start && e >= end);
+}
+
+void ena_pci_bridge_mem_win_open(const struct ena_pci_cfg_io *io,
+				 const struct ena_pci_bdf *br, uint64_t start,
+				 uint64_t end)
+{
+	uint64_t s, e, base, limit;
+	uint32_t cmd, val;
+
+	bridge_mem_win_decode(io, br, &s, &e);
+	if (s <= start && e >= end)
+		return;
+
+	/* Widen over anything already open. The aperture must
+	 * decode, and a range firmware left for a device below the
+	 * bridge must keep decoding. start is 1 MiB aligned; the
+	 * limit rounds up to a 1 MiB bound, capped at the top of
+	 * the 32-bit window this register holds. */
+	base = start;
+	limit = align_up(end, ENA_PCI_BAR_WIN_GRAN) - 1;
+	if (e != 0) {
+		if (s < base)
+			base = s;
+		if (e > limit + 1)
+			limit = e - 1;
+	}
+	if (limit >= ENA_PCI_BAR_4G)
+		limit = ENA_PCI_BAR_4G - 1;
+
+	val = (((base >> 20) & 0xFFFu) << 4) | (((limit >> 20) & 0xFFFu) << 16);
+	io->write32(io->ctx, br->bus, br->dev, br->func,
+		    ENA_BRIDGE_REG_MEM_BASE, val);
 
 	cmd = io->read32(io->ctx, br->bus, br->dev, br->func,
 			 ENA_DEV_REG_COMMAND);
@@ -495,28 +568,6 @@ static void btree_append(char **p, int *room, const char *fmt, ...)
 		len = *room - 1;
 	*p += len;
 	*room -= len;
-}
-
-/* Decode one bridge memory (non-prefetchable) window at 0x20. The
- * halves hold address bits 31:20, so the window is 32-bit and
- * decodes at the 1 MiB bridge granularity. end is exclusive. A
- * window with base above limit decodes nothing. [Ticket 43fddb4065] */
-static void bridge_mem_win_decode(const struct ena_pci_cfg_io *io,
-				  const struct ena_pci_bdf *br, uint64_t *start,
-				  uint64_t *end)
-{
-	uint32_t bl = io->read32(io->ctx, br->bus, br->dev, br->func,
-				 ENA_BRIDGE_REG_MEM_BASE);
-	uint32_t base12 = (bl >> 4) & 0xFFFu;
-	uint32_t limit12 = (bl >> 16) & 0xFFFu;
-
-	if (base12 > limit12) {
-		*start = 0;
-		*end = 0;
-		return;
-	}
-	*start = (uint64_t)base12 << 20;
-	*end = ((uint64_t)limit12 << 20) + ENA_PCI_BAR_WIN_GRAN;
 }
 
 /* One bridge record: "bb:dd.f>sec-sub mbase-mlim", 1 MiB units. */
@@ -841,6 +892,14 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 				 (unsigned long)ap_size);
 			ena_pci_bridge_open_win(&io, &chain[i], ap,
 						ap + ap_size);
+			if (ap + ap_size <= ENA_PCI_BAR_4G) {
+				/* The 32-bit BARs are not
+				 * prefetchable. They route only
+				 * through the memory window, so
+				 * open it too. [Ticket 43fddb4065] */
+				ena_pci_bridge_mem_win_open(&io, &chain[i], ap,
+							    ap + ap_size);
+			}
 		}
 	}
 	bar_dump_bridge_tree(&io, nchain > 0 ? chain : NULL,
