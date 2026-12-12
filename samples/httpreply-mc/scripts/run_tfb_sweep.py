@@ -18,10 +18,13 @@ rep, report medians):
   /plaintext  concurrency 256, 1024, 4096
   stretch     one plaintext point at 16384 with --stretch
 
-The client runs standard wrk 4.x (keep-alive, no client-side
-pipelining). TFB plaintext uses pipelined load, so every number here
-is a lower bound versus TFB methodology. The script records this and
-the other deviations in the results JSON.
+The client runs wrk 4.x with keep-alive. By default one request is
+in flight per connection. --pipeline-depth N loads the official TFB
+pipeline.lua (verbatim copy at scripts/pipeline.lua) so each write
+puts N requests on the wire at once, the method TFB plaintext uses.
+TFB passes depth 16. Without --pipeline-depth, plaintext numbers are
+lower bounds versus TFB methodology. The script records the client
+mode, the script hash, and the other deviations in the results JSON.
 
 Method (same as run_ec2_verification.py):
 
@@ -46,6 +49,10 @@ Usage examples:
   python3 scripts/run_tfb_sweep.py --target unikraft \
       --instance-type c6i.xlarge --workers 4 --only plaintext \
       --stretch   # plaintext re-run only, plus the stretch point
+  python3 scripts/run_tfb_sweep.py --target unikraft \
+      --instance-type c6i.large --workers 2 --only plaintext \
+      --pipeline-depth 16   # pipelined plaintext re-run [Ticket
+                            # c5408a53e8]
 
 --print-plans DIR writes the generated cloud-init scripts to DIR and
 exits, so they can be reviewed or shell-checked without touching AWS.
@@ -218,6 +225,18 @@ def parse_args():
         "plan. [Ticket 68b37524bb]",
     )
     ap.add_argument(
+        "--pipeline-depth",
+        type=int,
+        default=0,
+        help="Pipelined plaintext mode for the TFB method. 0, the "
+        "default, keeps standard wrk: one request in flight per "
+        "connection. N > 0 loads scripts/pipeline.lua, the official "
+        "TFB client script, and passes N to it, so each plaintext "
+        "write carries N requests. TFB uses 16. JSON points stay "
+        "single-request, as in the official toolset. [Ticket "
+        "c5408a53e8]",
+    )
+    ap.add_argument(
         "--print-plans",
         metavar="DIR",
         default=None,
@@ -240,14 +259,14 @@ def stretch_point():
     return ("plaintext", STRETCH_CONC)
 
 
+def pipeline_lua_src():
+    """Official TFB pipeline.lua, kept verbatim beside this script."""
+    return (Path(__file__).resolve().parent / "pipeline.lua").read_text()
+
+
 def deviations(args, plan):
     """Methodology deviations from the official TFB method."""
     dev = [
-        "Client-side pipelining: standard wrk 4.x uses one request in "
-        "flight per keep-alive connection. TFB plaintext drives use "
-        "pipelined clients. Numbers are lower bounds vs TFB "
-        "methodology. No pipelined client exists in the Ubuntu client "
-        "image, and faking one with a patched wrk was rejected.",
         "One client instance, not the multi-machine load generator pool "
         "TFB uses at 256/1024/4096/16384 concurrency.",
         f"{DURATION_S} s per rep with {REPS} reps per point, not the TFB "
@@ -257,6 +276,21 @@ def deviations(args, plan):
         "TFB warmup (setup/verify) is replaced by tfb_validate.sh as the "
         "compliance gate plus one short warmup run.",
     ]
+    if args.pipeline_depth > 0:
+        dev.append(
+            f"Client-side pipelining is ON for plaintext at depth "
+            f"{args.pipeline_depth}, the official TFB pipeline.lua "
+            "loaded with wrk 4.x. JSON points stay single-request, "
+            "as in the official toolset."
+        )
+    else:
+        dev.append(
+            "Client-side pipelining: standard wrk 4.x uses one request in "
+            "flight per keep-alive connection. TFB plaintext drives use "
+            "pipelined clients. Plaintext numbers are lower bounds vs TFB "
+            "methodology. Use --pipeline-depth 16 for the TFB method. "
+            "[Ticket c5408a53e8]"
+        )
     if args.target == "unikraft":
         dev.append(
             f"Unikernel worker count {args.workers} on {args.instance_type}. "
@@ -268,7 +302,7 @@ def deviations(args, plan):
     return dev
 
 
-def client_user_data(args, validator_src, plan, stretch):
+def client_user_data(args, validator_src, plan, stretch, pipeline_lua=None):
     """Cloud-init for the wrk client. It gates on the validator, then
     runs every point and writes the markers the monitor reads. The
     validator is embedded as gzip + base64 because the AWS CLI caps
@@ -279,12 +313,18 @@ def client_user_data(args, validator_src, plan, stretch):
     )
     points = list(plan)
     check_legacy = 1 if args.target == "unikraft" else 0
+    pipelined = args.pipeline_depth > 0 and pipeline_lua
+    if pipelined:
+        pipeline_b64 = base64.b64encode(gzip.compress(pipeline_lua.encode(), 9)).decode(
+            "ascii"
+        )
     loop_lines = []
     for ep, c in points:
-        loop_lines.append(f"run_point {ep} {c} {REPS} 0")
+        pip = 1 if (pipelined and ep == "plaintext") else 0
+        loop_lines.append(f"run_point {ep} {c} {REPS} 0 {pip}")
     if stretch:
         ep, c = stretch_point()
-        loop_lines.append(f"run_point {ep} {c} {REPS} 1")
+        loop_lines.append(f"run_point {ep} {c} {REPS} 1 {1 if pipelined else 0}")
     loop = "\n".join(loop_lines)
     return f"""#!/bin/bash
 set -e
@@ -342,18 +382,23 @@ echo "WARMUP_RC=$?"
 set -e
 sleep 5
 
+{"echo '" + pipeline_b64 + "' | base64 -d | gunzip > /root/pipeline.lua\necho \"PIPELINE_LUA sha256=$(sha256sum /root/pipeline.lua | cut -d' ' -f1) depth=" + str(args.pipeline_depth) + '"\n' if pipelined else ""}
 # Per-rep runner. Records the wall window for CloudWatch attribution
 # and the client CPU busy percent from /proc/stat deltas.
 cpu_snap() {{ awk '/^cpu /{{ t=0; for (i=2; i<=NF; i++) t+=$i; print t, $5+$6 }}' /proc/stat; }}
 
 run_point() {{
-    ep=$1; c=$2; reps=$3; stop_on_fail=$4
+    ep=$1; c=$2; reps=$3; stop_on_fail=$4; pipelined=${{5:-0}}
+    EXTRA=""
+    if [ "$pipelined" = "1" ]; then
+        EXTRA="-s /root/pipeline.lua -- {args.pipeline_depth}"
+    fi
     r=1
     while [ $r -le $reps ]; do
         f=/root/w_${{ep}}_c${{c}}_r${{r}}.txt
         T0=$(date +%s); S1=$(cpu_snap)
         RC=0
-        timeout --kill-after=10s $((DUR+40))s wrk -t{args.client_threads} -c$c -d${{DUR}}s --latency http://{TARGET_PRIVATE_IP}:8080/$ep > $f 2>&1 || RC=$?
+        timeout --kill-after=10s $((DUR+40))s wrk -t{args.client_threads} -c$c -d${{DUR}}s --latency http://{TARGET_PRIVATE_IP}:8080/$ep $EXTRA > $f 2>&1 || RC=$?
         S2=$(cpu_snap); T1=$(date +%s)
         BUSY=$(awk -v s1="$S1" -v s2="$S2" 'BEGIN {{
             split(s1, a, " "); split(s2, b, " ")
@@ -362,7 +407,7 @@ run_point() {{
             printf "%.1f", 100 * (1 - di / dt)
         }}')
         echo "STEP_WINDOW ep=$ep c=$c r=$r start=$T0 end=$T1" >> /root/step_times.txt
-        echo "CPUSAMP ep=$ep c=$c r=$r busy=$BUSY rc=$RC"
+        echo "CPUSAMP ep=$ep c=$c r=$r busy=$BUSY rc=$RC pipelined=$pipelined"
         echo "=== DONE ep=$ep c=$c r=$r rc=$RC busy=$BUSY $(date -u) ===" | tee -a /root/wrk_sweep.log
         if [ $RC -ne 0 ] || [ ! -s $f ]; then
             echo "POINT_FAIL ep=$ep c=$c r=$r rc=$RC" | tee -a /root/wrk_sweep.log
@@ -741,7 +786,13 @@ def main():
         out = Path(args.print_plans)
         out.mkdir(parents=True, exist_ok=True)
         (out / "client_user_data.sh").write_text(
-            client_user_data(args, validator_src, plan, args.stretch)
+            client_user_data(
+                args,
+                validator_src,
+                plan,
+                args.stretch,
+                pipeline_lua_src() if args.pipeline_depth > 0 else None,
+            )
         )
         (out / "nginx_user_data.sh").write_text(nginx_user_data())
         print(f"[SUCCESS] wrote plans to {out}")
@@ -808,7 +859,13 @@ def main():
             args.client_type,
             CLIENT_PRIVATE_IP,
             f"{tag_base}-client",
-            client_user_data(args, validator_src, plan, args.stretch),
+            client_user_data(
+                args,
+                validator_src,
+                plan,
+                args.stretch,
+                pipeline_lua_src() if args.pipeline_depth > 0 else None,
+            ),
         )
 
         n_points = len(plan) + (1 if args.stretch else 0)
@@ -952,6 +1009,12 @@ def main():
                 "duration_s": DURATION_S,
                 "reps": REPS,
                 "stretch": args.stretch,
+                "pipeline_depth": args.pipeline_depth,
+                "pipeline_lua_sha256": (
+                    hashlib.sha256(pipeline_lua_src().encode()).hexdigest()
+                    if args.pipeline_depth > 0
+                    else None
+                ),
                 "gate_failed": gate_failed,
                 "validator_rc": validate_rc,
                 "deviations": deviations(args, plan),
