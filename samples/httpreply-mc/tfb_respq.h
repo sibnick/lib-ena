@@ -175,7 +175,11 @@ static inline int tfb_respq_send(struct tfb_respq *q, struct tfb_resp_pool *p,
 					r->off += (uint32_t)n;
 					continue;
 				}
-				return 1;
+				if (n < 0 &&
+				    (errno == EAGAIN || errno == EWOULDBLOCK ||
+				     errno == ENOBUFS || errno == EBUSY))
+					return 1;
+				return -1;
 			}
 
 			return -1;

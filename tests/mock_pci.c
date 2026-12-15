@@ -964,18 +964,19 @@ void mock_ena_hw_emulate_tx(struct mock_ena_hw *hw, struct ena_ring *ring,
 	if (qid >= MOCK_MAX_IO_QUEUES)
 		qid = 0;
 
+	unsigned int cursor = 0;
+
 	cq_descs = (struct ena_eth_io_tx_cdesc *)ring->cq_virt;
 
 	for (i = 0; i < count; i++) {
 		const struct ena_eth_io_tx_desc *slot_desc;
 		unsigned int scan;
 
-		/* Walk past metadata descriptors. The device posts no
-		 * completion for a TSO meta descriptor; the data
-		 * descriptor that follows carries the request ID.
-		 * [Ticket ac1f94c400] */
+		/* Walk past metadata descriptors using a monotonic cursor
+		 * so count > 1 never re-completes a TSO data descriptor.
+		 * [Ticket ac1f94c400] [Ticket 2d8a73929b] */
 		for (scan = 0; scan < ring->sq_depth; scan++) {
-			sq_idx = (ring->sq_head + (uint16_t)(i + scan)) &
+			sq_idx = (ring->sq_head + (uint16_t)(cursor + scan)) &
 				 (ring->sq_depth - 1);
 
 			if (ring->is_llq && ring->push_buf_virt) {
@@ -999,6 +1000,7 @@ void mock_ena_hw_emulate_tx(struct mock_ena_hw *hw, struct ena_ring *ring,
 		}
 		if (scan >= ring->sq_depth)
 			return;
+		cursor += scan + 1;
 
 		req_id = (uint16_t)(((slot_desc->len_ctrl &
 				      ENA_ETH_IO_TX_DESC_REQ_ID_HI_MASK) >>

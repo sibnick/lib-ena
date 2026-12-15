@@ -99,7 +99,7 @@ PROBE_PORT = 8080
 # Mirrors MC_TSO_MSS in the sample. The device cuts wire segments of
 # this TCP payload size from every probe GSO frame.
 PROBE_MSS = 1300
-DATE_STR = time.strftime("%Y-%d-%m")
+DATE_STR = time.strftime("%Y-%m-%d")
 
 
 def launch_capture_client():
@@ -235,7 +235,7 @@ def check_pcap(path):
     # Classic pcap magic, microsecond or nanosecond resolution, both
     # byte orders. tcpdump on Ubuntu 24.04 writes the nanosecond form.
     endian = None
-    if data[:4] in (b"\xd4\xc3\xb6\xa1", b"\xd4\xc3\xb2\xa1"):
+    if data[:4] in (b"\x4d\x3c\xb2\xa1", b"\xd4\xc3\xb2\xa1"):
         endian = "<"
     elif data[:4] in (b"\xa1\xb2\xc3\xd4", b"\xa1\xb2\x3c\x4d"):
         endian = ">"
@@ -271,9 +271,12 @@ def check_pcap(path):
         if len(pkt) == probe_len:
             probe_count += 1
         # Recompute the TCP checksum over pseudo-header and segment.
-        # Zero the checksum field before summing: that is what a
-        # sender computes over.
-        tcp_all = pkt[14 + ihl :]
+        # Slice to IPv4 total_length so Ethernet trailer padding is excluded.
+        ip_total_len = struct.unpack_from(">H", pkt, 16)[0]
+        ip_end = min(len(pkt), 14 + ip_total_len)
+        tcp_all = pkt[14 + ihl : ip_end]
+        if len(tcp_all) < 20:
+            continue
         wire = struct.unpack_from(">H", tcp_all, 16)[0]
         tcp = tcp_all[:16] + b"\x00\x00" + tcp_all[18:]
         ph = pkt[26:34] + bytes([0, 6]) + struct.pack(">H", len(tcp_all))
@@ -439,9 +442,7 @@ def main():
                 ],
                 check=False,
             )
-            waiter = ["aws", "ec2", "wait", "instances-terminated"]
-            for i in ids:
-                waiter += ["--instance-ids", i]
+            waiter = ["aws", "ec2", "wait", "instances-terminated", "--instance-ids", *ids]
             run_cmd(waiter + ["--region", AWS_REGION], check=False)
         if ami_id:
             run_cmd(

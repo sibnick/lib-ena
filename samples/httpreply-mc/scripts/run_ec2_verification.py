@@ -197,7 +197,7 @@ def create_bootable_disk_uefi(kernel_efi_path, sample_dir, cmdline):
         f.write(b"\0" * 32 * 1024 * 1024)
     # FAT16. OVMF's FAT driver rejects the FAT32 layout that mkfs.vfat
     # makes for a 32 MiB image. The ESP spec allows FAT16 under 512 MiB.
-    run_cmd(f"mkfs.vfat -F 16 {esp_img}")
+    run_cmd(["mkfs.vfat", "-F", "16", str(esp_img)])
 
     mtools_env = os.environ.copy()
     mtools_env["MTOOLS_SKIP_CHECK"] = "1"

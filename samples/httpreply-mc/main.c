@@ -370,10 +370,11 @@ struct mc_arp_req {
 } __align(64);
 
 static struct mc_arp_pub mc_arp_pub;
-static struct mc_arp_req mc_arp_req;
+static struct mc_arp_req mc_arp_req[MC_MAX_WORKERS];
 static uint32_t mc_arp_seen[LWIP_CORE_MAX < MC_MAX_WORKERS ? MC_MAX_WORKERS
 							   : LWIP_CORE_MAX];
-static uint32_t mc_arp_req_served;
+static uint32_t mc_arp_req_served[MC_MAX_WORKERS];
+static __nsec mc_arp_req_last[MC_MAX_WORKERS];
 
 /*
  * Bounded interval for the cross-core ARP sync. The worker loop
@@ -401,40 +402,76 @@ static __nsec mc_arp_sync_last[MC_MAX_WORKERS];
 static void mc_arp_publish(void)
 {
 	struct lwip_core_state *cs;
-	unsigned int i, j;
+	unsigned int i, j, c;
 	bool changed = false;
 
 	if (!netif_default)
 		return;
 
-	/* Service any ARP resolution requests from secondary cores */
-	if (mc_arp_req.version != mc_arp_req_served) {
-		mc_arp_req_served = mc_arp_req.version;
-		uk_arch_rmb();
-		if (!ip4_addr_isany_val(mc_arp_req.ipaddr))
-			etharp_request(netif_default, &mc_arp_req.ipaddr);
+	/* Service any ARP resolution requests from secondary cores. Each
+	 * core owns its own slot so APs never race. [Ticket 0927fa2537] */
+	for (c = 1; c < MC_MAX_WORKERS; c++) {
+		uint32_t ver = mc_arp_req[c].version;
+
+		if (ver != mc_arp_req_served[c]) {
+			ip4_addr_t target;
+
+			mc_arp_req_served[c] = ver;
+			uk_arch_rmb();
+			target = mc_arp_req[c].ipaddr;
+			if (!ip4_addr_isany_val(target))
+				etharp_request(netif_default, &target);
+		}
 	}
 
 	cs = lwip_get_core_state();
 
+	/* Check whether any entry changed before opening the seqlock. */
 	for (i = 0; i < ARP_TABLE_SIZE; i++) {
 		struct etharp_entry *e = &cs->arp_table[i];
+		bool found = false;
 
 		if (e->state < MC_ARP_STATE_STABLE ||
 		    ip4_addr_isany_val(e->ipaddr))
 			continue;
 
-		bool found = false;
 		for (j = 0; j < mc_arp_pub.count; j++) {
 			if (ip4_addr_cmp(&mc_arp_pub.entries[j].ipaddr,
 					 &e->ipaddr)) {
 				found = true;
 				if (memcmp(&mc_arp_pub.entries[j].mac,
 					   &e->ethaddr,
-					   sizeof(struct eth_addr)) != 0) {
-					mc_arp_pub.entries[j].mac = e->ethaddr;
+					   sizeof(struct eth_addr)) != 0)
 					changed = true;
-				}
+				break;
+			}
+		}
+		if (!found && mc_arp_pub.count < MC_ARP_SYNC_MAX)
+			changed = true;
+	}
+	if (!changed)
+		return;
+
+	/* Even/odd seqlock: odd version while updating entries. */
+	mc_arp_pub.version++;
+	uk_arch_wmb();
+
+	for (i = 0; i < ARP_TABLE_SIZE; i++) {
+		struct etharp_entry *e = &cs->arp_table[i];
+		bool found = false;
+
+		if (e->state < MC_ARP_STATE_STABLE ||
+		    ip4_addr_isany_val(e->ipaddr))
+			continue;
+
+		for (j = 0; j < mc_arp_pub.count; j++) {
+			if (ip4_addr_cmp(&mc_arp_pub.entries[j].ipaddr,
+					 &e->ipaddr)) {
+				found = true;
+				if (memcmp(&mc_arp_pub.entries[j].mac,
+					   &e->ethaddr,
+					   sizeof(struct eth_addr)) != 0)
+					mc_arp_pub.entries[j].mac = e->ethaddr;
 				break;
 			}
 		}
@@ -443,27 +480,21 @@ static void mc_arp_publish(void)
 			mc_arp_pub.entries[mc_arp_pub.count].ipaddr = e->ipaddr;
 			mc_arp_pub.entries[mc_arp_pub.count].mac = e->ethaddr;
 			mc_arp_pub.count++;
-			changed = true;
 		}
 	}
 
-	if (changed) {
-		uk_arch_wmb();
-		mc_arp_pub.version++;
-	}
+	uk_arch_wmb();
+	mc_arp_pub.version++;
 }
 
 static void mc_arp_adopt(unsigned int core_id, __nsec now)
 {
 	struct lwip_core_state *cs;
-	uint32_t count, i;
+	uint32_t count, i, v1, v2;
 	struct mc_arp_pub_entry entries[MC_ARP_SYNC_MAX];
 
-	if (!netif_default)
+	if (!netif_default || core_id >= MC_MAX_WORKERS)
 		return;
-
-	/* Check if any entry in our local ARP table is PENDING */
-	static __nsec last_arp_req;
 
 	cs = lwip_get_core_state();
 	for (i = 0; i < ARP_TABLE_SIZE; i++) {
@@ -471,21 +502,22 @@ static void mc_arp_adopt(unsigned int core_id, __nsec now)
 
 		if (e->state == MC_ARP_STATE_PENDING &&
 		    !ip4_addr_isany_val(e->ipaddr)) {
-			if (!ip4_addr_cmp(&mc_arp_req.ipaddr, &e->ipaddr) ||
-			    (now - last_arp_req >=
+			if (!ip4_addr_cmp(&mc_arp_req[core_id].ipaddr,
+					  &e->ipaddr) ||
+			    (now - mc_arp_req_last[core_id] >=
 			     ukarch_time_msec_to_nsec(500))) {
-				last_arp_req = now;
-				mc_arp_req.ipaddr = e->ipaddr;
+				mc_arp_req_last[core_id] = now;
+				mc_arp_req[core_id].ipaddr = e->ipaddr;
 				uk_arch_wmb();
-				mc_arp_req.version++;
+				mc_arp_req[core_id].version++;
 			}
 			break;
 		}
 	}
 
-	if (mc_arp_pub.version == mc_arp_seen[core_id])
+	v1 = mc_arp_pub.version;
+	if ((v1 & 1u) || v1 == mc_arp_seen[core_id])
 		return;
-	mc_arp_seen[core_id] = mc_arp_pub.version;
 
 	uk_arch_rmb();
 	count = mc_arp_pub.count;
@@ -494,6 +526,12 @@ static void mc_arp_adopt(unsigned int core_id, __nsec now)
 
 	for (i = 0; i < count; i++)
 		entries[i] = mc_arp_pub.entries[i];
+
+	uk_arch_rmb();
+	v2 = mc_arp_pub.version;
+	if (v2 != v1)
+		return;
+	mc_arp_seen[core_id] = v1;
 
 	for (i = 0; i < count; i++) {
 		if (ip4_addr_isany_val(entries[i].ipaddr))
@@ -1163,16 +1201,23 @@ static size_t mc_netlog_snapshot(char *out, size_t cap)
 	return n;
 }
 
-static char mc_netlog_body[MC_NETLOG_SEND];
+static char mc_netlog_body[MC_MAX_WORKERS][MC_NETLOG_SEND];
 
-/* Serve the log ring on this diagnostic connection, then close it. */
+/* Serve the log ring on this diagnostic connection, then close it.
+ * Use a per-worker buffer and bound EAGAIN retries so a stalled client
+ * cannot starve the worker. [Ticket 0927fa2537] */
 static void mc_netlog_send_response(struct worker_ctx *w, int fd)
 {
 	char hdr[128];
+	char *body;
 	size_t blen, hlen;
 	size_t off;
+	unsigned int spins;
 
-	blen = mc_netlog_snapshot(mc_netlog_body, sizeof(mc_netlog_body));
+	if (!w || w->worker_id < 0 || w->worker_id >= MC_MAX_WORKERS)
+		return;
+	body = mc_netlog_body[w->worker_id];
+	blen = mc_netlog_snapshot(body, MC_NETLOG_SEND);
 	hlen = (size_t)snprintf(hdr, sizeof(hdr),
 				"HTTP/1.1 200 OK\r\n"
 				"Content-Type: text/plain; charset=utf-8\r\n"
@@ -1180,25 +1225,29 @@ static void mc_netlog_send_response(struct worker_ctx *w, int fd)
 				"Connection: close\r\n\r\n",
 				(unsigned int)blen);
 
-	for (off = 0; off < hlen;) {
+	for (off = 0, spins = 0; off < hlen;) {
 		ssize_t n = send(fd, hdr + off, hlen - off, 0);
 		if (n > 0) {
 			off += (size_t)n;
+			spins = 0;
 			continue;
 		}
-		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+		    ++spins < 10000u) {
 			drive_core_stack(w->worker_id);
 			continue;
 		}
 		return;
 	}
-	for (off = 0; off < blen;) {
-		ssize_t n = send(fd, mc_netlog_body + off, blen - off, 0);
+	for (off = 0, spins = 0; off < blen;) {
+		ssize_t n = send(fd, body + off, blen - off, 0);
 		if (n > 0) {
 			off += (size_t)n;
+			spins = 0;
 			continue;
 		}
-		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+		    ++spins < 10000u) {
 			drive_core_stack(w->worker_id);
 			continue;
 		}
@@ -1307,15 +1356,25 @@ static int handle_readable(struct worker_ctx *w, int fd)
 			/* One whole legacy request: the original path. */
 			w->byte_count += http_resp_len;
 			if (fd < MAX_TRACKED_FDS) {
+				int rc;
+
 				w->resp_pending[fd] = (uint32_t)http_resp_len;
-				if (send_pending_response(
-					w, fd, EPOLLIN | EPOLLRDHUP) < 0)
+				rc = send_pending_response(
+				    w, fd, EPOLLIN | EPOLLRDHUP);
+				if (rc < 0)
 					return -1;
+				if (!req.keep_alive) {
+					if (rc == 1 && c) {
+						c->close_after = 1;
+						break;
+					}
+					return -1;
+				}
 			} else {
 				send(fd, http_response, http_resp_len, 0);
+				if (!req.keep_alive)
+					return -1;
 			}
-			if (!req.keep_alive)
-				return -1;
 			continue;
 		}
 
@@ -1860,6 +1919,12 @@ static __noreturn void run_to_completion_worker(int core_id)
 							 * 1152cbcaca]
 							 */
 							if (rc == 0 &&
+							    w->conns[fd2]
+								.close_after)
+								drop_connection(
+								    w, fd2);
+							else if (
+							    rc == 0 &&
 							    handle_readable(
 								w, fd2) < 0)
 								drop_connection(
@@ -2372,14 +2437,14 @@ int main(int argc, char **argv)
 		 * routed hot path never mallocs. [Ticket 0f377016a9] */
 		mc_workers[i].pool_slots =
 		    malloc(TFB_RESPQ_SLOTS * sizeof(struct tfb_resp));
-		if (mc_workers[i].pool_slots)
-			tfb_pool_init(&mc_workers[i].pool,
-				      mc_workers[i].pool_slots,
-				      TFB_RESPQ_SLOTS);
-		else
+		if (!mc_workers[i].pool_slots) {
 			printf("httpreply-mc: [ERR] worker %d response pool "
 			       "alloc failed\n",
 			       i);
+			return 1;
+		}
+		tfb_pool_init(&mc_workers[i].pool, mc_workers[i].pool_slots,
+			      TFB_RESPQ_SLOTS);
 		mc_workers[i].conn_count = 0;
 		mc_workers[i].req_count = 0;
 		mc_workers[i].byte_count = 0;

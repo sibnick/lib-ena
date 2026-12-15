@@ -108,6 +108,11 @@ int ena_tx_submit(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 	if (pkt->len == 0 || pkt->len > 0xFFFFu)
 		return -EINVAL;
 
+	if (pkt->tso_en &&
+	    (pkt->mss == 0 || pkt->mss > 0x3FFFu || pkt->header_len == 0 ||
+	     pkt->header_len > 255u || pkt->header_len > pkt->len))
+		return -EINVAL;
+
 	ena_ring_lock(ring);
 
 	if (ring->free_req_count == 0) {

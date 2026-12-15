@@ -316,8 +316,8 @@ for i in $(seq 1 120); do
     sleep 2
 done
 if [ "$OK" != "1" ]; then
-    echo "GATE_FAIL: target never returned HTTP 200 on /plaintext" > /root/wrk_sweep.log
-    echo "ALL_DONE $(date -u)" >> /root/wrk_sweep.log
+    echo "GATE_FAIL: target never returned HTTP 200 on /plaintext" | tee /root/wrk_sweep.log
+    echo "ALL_DONE $(date -u)" | tee -a /root/wrk_sweep.log
     exit 0
 fi
 
@@ -330,8 +330,8 @@ set -e
 echo "TFB_VALIDATE_RC=$VRC"
 cat /root/tfb_validate.txt
 if [ "$VRC" != "0" ]; then
-    echo "VALIDATE_FAIL rc=$VRC; sweep NOT started" > /root/wrk_sweep.log
-    echo "ALL_DONE $(date -u)" >> /root/wrk_sweep.log
+    echo "VALIDATE_FAIL rc=$VRC; sweep NOT started" | tee /root/wrk_sweep.log
+    echo "ALL_DONE $(date -u)" | tee -a /root/wrk_sweep.log
     exit 0
 fi
 
@@ -758,7 +758,7 @@ def main():
     date_str = time.strftime("%Y-%m-%d")
     tag_base = f"tfb-{args.target}-{args.instance_type}"
     kernel_sha = None
-    if args.target == "unikraft":
+    if args.target == "unikraft" and not args.ami_id:
         kernel_sha = hashlib.sha256(Path(args.kernel).read_bytes()).hexdigest()
 
     print(f"[CONFIG] {json.dumps(vars(args), default=str)}")
@@ -1013,7 +1013,7 @@ def main():
                             "json",
                         ]
                     )
-                    if all(s in ("terminated", "shutting-down") for s in json.loads(d)):
+                    if all(s == "terminated" for s in json.loads(d)):
                         print("[SUCCESS] instances terminated.")
                         break
                     time.sleep(3)
@@ -1021,32 +1021,38 @@ def main():
                 print(f"[WARN] terminate loop failed: {e}")
         if created_ami_id and not args.keep_ami:
             print(f"[INFO] deregistering AMI {created_ami_id}")
-            run_cmd(
-                [
-                    "aws",
-                    "ec2",
-                    "deregister-image",
-                    "--image-id",
-                    created_ami_id,
-                    "--region",
-                    AWS_REGION,
-                ]
-            )
+            try:
+                run_cmd(
+                    [
+                        "aws",
+                        "ec2",
+                        "deregister-image",
+                        "--image-id",
+                        created_ami_id,
+                        "--region",
+                        AWS_REGION,
+                    ]
+                )
+            except Exception as e:
+                print(f"[WARN] deregister-image failed: {e}")
         elif created_ami_id:
             print(f"[KEEP-AMI] {created_ami_id}")
         if created_snap_id and not args.keep_ami:
             print(f"[INFO] deleting snapshot {created_snap_id}")
-            run_cmd(
-                [
-                    "aws",
-                    "ec2",
-                    "delete-snapshot",
-                    "--snapshot-id",
-                    created_snap_id,
-                    "--region",
-                    AWS_REGION,
-                ]
-            )
+            try:
+                run_cmd(
+                    [
+                        "aws",
+                        "ec2",
+                        "delete-snapshot",
+                        "--snapshot-id",
+                        created_snap_id,
+                        "--region",
+                        AWS_REGION,
+                    ]
+                )
+            except Exception as e:
+                print(f"[WARN] delete-snapshot failed: {e}")
         elif created_snap_id:
             print(f"[KEEP-SNAP] {created_snap_id}")
 

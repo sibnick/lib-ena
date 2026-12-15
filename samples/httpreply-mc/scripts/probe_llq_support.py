@@ -93,6 +93,7 @@ def aws(args, timeout=120):
         ["aws"] + args + ["--region", AWS_REGION],
         capture_output=True,
         text=True,
+        errors="replace",
         timeout=timeout,
     )
     return p.returncode, p.stdout.strip(), p.stderr.strip()
@@ -257,29 +258,36 @@ def probe(ami, itype):
         return None
     iid = out.strip()
     print(f"[PROBE] {itype}: launched {iid}")
-    if wait_state(iid, "running") != "running":
-        print(f"[PROBE] {itype}: never reached running")
-        verdict = "launch-fail"
-        text, source = "", ""
-    else:
-        text, source = capture(iid)
-        line = next((l for l in text.splitlines() if "LLQ" in l), "")
-        if "LLQ:" in line and "not supported" in line:
-            verdict = "unsupported"
-        elif "LLQ:" in line:
-            verdict = "SUPPORTED"
-        elif text:
-            verdict = f"no-llq-line({source},{len(text)}B)"
+    verdict = "error"
+    text, source = "", ""
+    try:
+        if wait_state(iid, "running") != "running":
+            print(f"[PROBE] {itype}: never reached running")
+            verdict = "launch-fail"
         else:
-            verdict = "no-console"
-        print(f"[PROBE] {itype}: {verdict}  ({line[:120]})")
-    if text:
-        print(f"[PROBE] {itype}: capture source={source}")
-        print("---- captured text (tail 30) ----")
-        print("\n".join(text.splitlines()[-30:]))
-        print("---------------------------------")
-    aws(["ec2", "terminate-instances", "--instance-ids", iid])
-    wait_state(iid, "terminated")
+            text, source = capture(iid)
+            line = next((l for l in text.splitlines() if "LLQ" in l), "")
+            if "LLQ:" in line and (
+                "not supported" in line or "disabled" in line or "failed" in line
+            ):
+                verdict = "unsupported"
+            elif "LLQ:" in line and "enabled" in line:
+                verdict = "SUPPORTED"
+            elif "LLQ:" in line:
+                verdict = f"llq-other({line[:60]})"
+            elif text:
+                verdict = f"no-llq-line({source},{len(text)}B)"
+            else:
+                verdict = "no-console"
+            print(f"[PROBE] {itype}: {verdict}  ({line[:120]})")
+        if text:
+            print(f"[PROBE] {itype}: capture source={source}")
+            print("---- captured text (tail 30) ----")
+            print("\n".join(text.splitlines()[-30:]))
+            print("---------------------------------")
+    finally:
+        aws(["ec2", "terminate-instances", "--instance-ids", iid])
+        wait_state(iid, "terminated")
     return verdict
 
 
@@ -300,28 +308,34 @@ def main():
         print(f"[ERR] kernel not found: {kernel}")
         sys.exit(1)
 
-    if uefi:
-        cidr = sum(bin(int(x)).count("1") for x in NETMASK.split("."))
-        cmdline = f"unikraft netdev.ip={TARGET_PRIVATE_IP}/{cidr}:{GATEWAY_IP} --"
-        disk = create_bootable_disk_uefi(kernel, SAMPLE_DIR, cmdline)
-        snap = upload_ebs_snapshot(disk, SAMPLE_DIR)
-        ami = register_ami(snap, boot_mode="uefi")
-    else:
-        disk = create_bootable_disk(kernel, SAMPLE_DIR)
-        snap = upload_ebs_snapshot(disk, SAMPLE_DIR)
-        ami = register_ami(snap)
-
+    snap = None
+    ami = None
     results = {}
     try:
+        if uefi:
+            cidr = sum(bin(int(x)).count("1") for x in NETMASK.split("."))
+            cmdline = (
+                f"unikraft netdev.ip={TARGET_PRIVATE_IP}/{cidr}:{GATEWAY_IP} --"
+            )
+            disk = create_bootable_disk_uefi(kernel, SAMPLE_DIR, cmdline)
+            snap = upload_ebs_snapshot(disk, SAMPLE_DIR)
+            ami = register_ami(snap, boot_mode="uefi")
+        else:
+            disk = create_bootable_disk(kernel, SAMPLE_DIR)
+            snap = upload_ebs_snapshot(disk, SAMPLE_DIR)
+            ami = register_ami(snap)
+
         for itype in types:
             if not wait_ip_free():
                 print(f"[ERR] {TARGET_PRIVATE_IP} still bound; aborting probe loop")
                 break
             results[itype] = probe(ami, itype)
     finally:
-        aws(["ec2", "deregister-image", "--image-id", ami])
-        time.sleep(5)
-        aws(["ec2", "delete-snapshot", "--snapshot-id", snap])
+        if ami:
+            aws(["ec2", "deregister-image", "--image-id", ami])
+            time.sleep(5)
+        if snap:
+            aws(["ec2", "delete-snapshot", "--snapshot-id", snap])
 
     print("\n=== LLQ probe summary ===")
     for t, v in results.items():

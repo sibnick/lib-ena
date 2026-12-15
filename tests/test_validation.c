@@ -2256,7 +2256,7 @@ int main(void)
 	RUN_TEST(test_validation_per_core_run_to_completion);
 
 	printf("========================================\n");
-	printf("ALL PHASE 10 VALIDATION TESTS PASSED (26/26)\n");
+	printf("ALL PHASE 10 VALIDATION TESTS PASSED (28/28)\n");
 	printf("========================================\n");
 	return 0;
 }

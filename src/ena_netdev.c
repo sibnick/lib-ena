@@ -338,6 +338,12 @@ static void ena_netdev_classify_tx_pkt(const struct uk_netbuf *pkt,
 		}
 	}
 
+	/* Propagate IPv4 Don't Fragment flag to the TX descriptor.
+	 * [Ticket 089d6b3101] */
+	if (tx_pkt->l3_proto == ENA_ETH_IO_L3_PROTO_IPV4 &&
+	    l3_off + 20u <= pkt->len)
+		tx_pkt->df = (data[l3_off + 6] & 0x40u) != 0;
+
 	/* Selectively enable hardware checksum offload if requested */
 	if (pkt->flags & UK_NETBUF_F_PARTIAL_CSUM) {
 		if (tx_pkt->l3_proto == ENA_ETH_IO_L3_PROTO_IPV4)
@@ -350,7 +356,7 @@ static void ena_netdev_classify_tx_pkt(const struct uk_netbuf *pkt,
 	 * descriptor. Parse the headers the stack built. Reject a
 	 * malformed buffer, and reject any GSO frame when the device
 	 * does not advertise tso_ipv4: without tso_en the caller drops
-	 * the frame. [Ticket ac1f94c400, b18e3ff663] */
+	 * the frame. [Ticket ac1f94c400, b18e3ff663, 089d6b3101] */
 	if ((pkt->flags & UK_NETBUF_F_GSO_TCPV4) &&
 	    tx_pkt->l3_proto == ENA_ETH_IO_L3_PROTO_IPV4 &&
 	    tx_pkt->l4_proto == ENA_ETH_IO_L4_PROTO_TCP && pkt->gso_size != 0 &&
@@ -360,12 +366,17 @@ static void ena_netdev_classify_tx_pkt(const struct uk_netbuf *pkt,
 
 		if (ihl >= 20u && l4_off + 20u <= pkt->len) {
 			size_t l4_len = (size_t)(data[l4_off + 12] >> 4) * 4u;
+			size_t calc_hdr = l4_off + l4_len;
+			size_t hdr_len = pkt->header_len
+					     ? (size_t)pkt->header_len
+					     : calc_hdr;
 
-			if (l4_len >= 20u && l4_off + l4_len <= pkt->len &&
-			    tso_supported) {
+			if (l4_len >= 20u && calc_hdr <= pkt->len &&
+			    hdr_len >= calc_hdr && hdr_len <= 255u &&
+			    hdr_len <= pkt->len && tso_supported) {
 				tx_pkt->tso_en = true;
 				tx_pkt->mss = pkt->gso_size;
-				tx_pkt->header_len = pkt->header_len;
+				tx_pkt->header_len = (uint16_t)hdr_len;
 				tx_pkt->l3_hdr_off = (uint8_t)l3_off;
 				tx_pkt->l3_hdr_len = (uint8_t)ihl;
 				tx_pkt->l4_hdr_len_words =
