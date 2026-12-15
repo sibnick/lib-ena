@@ -541,13 +541,11 @@ static int ena_netdev_tx_xmit_one(struct ena_ring *ring,
 				  const void *hdr_data, uint16_t *out_req_id)
 {
 #if !defined(__Unikraft__) || defined(CONFIG_LIBENA_LLQ)
-	/* The push path builds one descriptor and never emits the TSO
-	 * metadata descriptor. Send a GSO segment on the standard path
-	 * so the two paths agree on it. [Ticket 270874160b] */
-	if (ring->is_llq && !tx_pkt->tso_en) {
-		/* The LLQ push path sends no TSO metadata descriptor.
-		 * A TSO frame on an LLQ ring must not reach the device.
-		 * [Ticket ac1f94c400] */
+	/* The LLQ push path sends no TSO metadata descriptor.
+	 * Reject TSO frames on an LLQ ring instead of falling through
+	 * to host-memory SQ submission. [Ticket ac1f94c400] [Ticket 2210013804]
+	 */
+	if (ring->is_llq) {
 		if (tx_pkt->tso_en)
 			return -EOPNOTSUPP;
 
@@ -706,7 +704,8 @@ static void ena_netdev_info_get(struct uk_netdev *dev,
 	 * data pair but emits one whole frame per pair: it reports no
 	 * TSO to this driver. [Ticket b18e3ff663] */
 	info->features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO;
-	if (adapter->offload_tx_caps & ENA_ADMIN_OFFLOAD_TX_TSO_IPV4)
+	if ((adapter->offload_tx_caps & ENA_ADMIN_OFFLOAD_TX_TSO_IPV4) &&
+	    !adapter->llq_info.enabled)
 		info->features |= UK_NETDEV_F_TSO4;
 }
 
@@ -1440,7 +1439,8 @@ static int ena_netdev_info_get(struct uk_netdev *dev,
 	 * The c6i device answers tx_caps 0x00000003: no TSO reported
 	 * to this driver. [Ticket b18e3ff663] */
 	info->features = UK_NETDEV_F_PARTIAL_CSUM | UK_NETDEV_F_LRO;
-	if (dev->adapter->offload_tx_caps & ENA_ADMIN_OFFLOAD_TX_TSO_IPV4)
+	if ((dev->adapter->offload_tx_caps & ENA_ADMIN_OFFLOAD_TX_TSO_IPV4) &&
+	    !dev->adapter->llq_info.enabled)
 		info->features |= UK_NETDEV_F_TSO4;
 
 	return 0;

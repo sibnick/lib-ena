@@ -126,37 +126,66 @@ static int ena_acpi_parse_mcfg_all(uint64_t tab_paddr,
 		memcpy(&entry, base + off, sizeof(entry));
 		if (entry.end_bus < entry.start_bus)
 			continue;
-		if (outs && copied < max) {
+		if (outs) {
+			if (copied >= max)
+				break;
 			outs[copied].base = entry.base_address;
 			outs[copied].segment = entry.segment;
 			outs[copied].start_bus = entry.start_bus;
 			outs[copied].end_bus = entry.end_bus;
+			copied++;
+		} else {
+			copied++;
 		}
-		copied++;
 	}
 	return copied > 0 ? copied : -ENOENT;
 }
 
 /* Validate one MCFG table and copy the preferred region entry.
- * A segment-0 entry wins; else the first usable one. */
+ * A segment-0 entry wins; else the first usable one. Walks entries
+ * in one pass with O(1) stack. [Ticket 6ca1852457] */
 static int ena_acpi_parse_mcfg(uint64_t tab_paddr,
 			       struct ena_pci_ecam_info *out)
 {
-	struct ena_pci_ecam_info all[ENA_ACPI_MAX_ENTRIES];
-	int n, i, pick = -1;
+	const struct ena_acpi_sdt_hdr *h =
+	    (const struct ena_acpi_sdt_hdr *)(uintptr_t)tab_paddr;
+	const uint8_t *base = (const uint8_t *)h;
+	struct ena_acpi_mcfg_entry entry;
+	struct ena_pci_ecam_info first;
+	uint32_t off, n, seen;
+	int have_first = 0;
 
-	n = ena_acpi_parse_mcfg_all(tab_paddr, all, ENA_ACPI_MAX_ENTRIES);
-	if (n < 0)
-		return n;
-	for (i = 0; i < n; i++) {
-		if (all[i].segment == 0) {
-			pick = i;
-			break;
+	if (!h || !out || h->tab_len < 60u || h->tab_len > 65536u)
+		return -EINVAL;
+	if (ena_acpi_checksum(h, (size_t)h->tab_len) != 0)
+		return -EINVAL;
+
+	n = (h->tab_len - 44u) / 16u;
+	if (n > ENA_ACPI_MAX_ENTRIES)
+		return -EINVAL;
+
+	for (off = 44u, seen = 0; seen < n; off += 16u, seen++) {
+		memcpy(&entry, base + off, sizeof(entry));
+		if (entry.end_bus < entry.start_bus)
+			continue;
+		if (entry.segment == 0) {
+			out->base = entry.base_address;
+			out->segment = entry.segment;
+			out->start_bus = entry.start_bus;
+			out->end_bus = entry.end_bus;
+			return 0;
+		}
+		if (!have_first) {
+			first.base = entry.base_address;
+			first.segment = entry.segment;
+			first.start_bus = entry.start_bus;
+			first.end_bus = entry.end_bus;
+			have_first = 1;
 		}
 	}
-	if (pick < 0)
-		pick = 0;
-	*out = all[pick];
+	if (!have_first)
+		return -ENOENT;
+	*out = first;
 	return 0;
 }
 
@@ -761,7 +790,9 @@ static void ena_pci_ecam_setup(void)
 		goto fallback;
 	}
 
-	for (i = 0; i < (unsigned int)n; i++) {
+	for (i = 0; i < (unsigned int)n && i < ENA_ECAM_MAX_REGIONS &&
+		    s_nregions < ENA_ECAM_MAX_REGIONS;
+	     i++) {
 		/* Cover offsets 0..end_bus. That holds the spec view
 		 * (start_bus at offset 0) and the absolute view (bus
 		 * 0 at offset 0) in one mapping. */

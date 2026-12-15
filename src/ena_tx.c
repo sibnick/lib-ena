@@ -16,10 +16,17 @@
 
 uint16_t ena_tx_free_space(const struct ena_ring *ring)
 {
+	uint16_t desc_avail;
+
 	if (!ring || ring->ring_type != ENA_RING_TYPE_TX)
 		return 0;
 
-	return ring->free_req_count;
+	if (ring->sq_descs_inflight >= ring->sq_depth)
+		return 0;
+
+	desc_avail = (uint16_t)(ring->sq_depth - ring->sq_descs_inflight);
+	return ring->free_req_count < desc_avail ? ring->free_req_count
+						 : desc_avail;
 }
 
 /* Write the 16-byte TX metadata descriptor for one TSO submission and
@@ -110,12 +117,19 @@ int ena_tx_submit(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 
 	/* A TSO frame occupies two SQ slots: the metadata descriptor
 	 * and the data descriptor. Keep one slot clear of the device
-	 * head, like the upstream queue-space check, so the producer
-	 * cannot lap the consumer. [Ticket ac1f94c400] */
+	 * head for multi-descriptor pairs, and always enforce the SQ
+	 * descriptor budget for plain frames so TSO in-flight slots
+	 * cannot be lapped. [Ticket ac1f94c400] [Ticket e456291ce8] */
 	descs_used = pkt->tso_en ? 2 : 1;
-	if (descs_used > 1 &&
-	    (unsigned int)ring->sq_descs_inflight + descs_used >
-		(unsigned int)ring->sq_depth - 1u) {
+	if (descs_used > 1) {
+		if (ring->sq_depth <= 1 ||
+		    (unsigned int)ring->sq_descs_inflight + descs_used >
+			(unsigned int)ring->sq_depth - 1u) {
+			ena_ring_unlock(ring);
+			return -EBUSY;
+		}
+	} else if ((unsigned int)ring->sq_descs_inflight + descs_used >
+		   (unsigned int)ring->sq_depth) {
 		ena_ring_unlock(ring);
 		return -EBUSY;
 	}

@@ -524,6 +524,8 @@ static void mc_arp_adopt(unsigned int core_id, __nsec now)
  * the lock-free per-core heap corrupts. [Ticket f47bdd0ed1]
  */
 static struct uk_sched *mc_cpu_sched[MC_MAX_WORKERS];
+static void *mc_ap_tls[MC_MAX_WORKERS];
+static void *mc_ap_auxstack[MC_MAX_WORKERS];
 
 /*
  * Get the scheduler that owns CPU idx. NULL means that CPU never
@@ -715,8 +717,16 @@ static int mc_tso_probe_send(struct uk_netdev *dev, uint16_t queue_id,
 	mc_tso_put16(f + 18, (uint16_t)n);
 	f[22] = 64;
 	f[23] = 6;
-	mc_tso_put32(f + 26, ip4_addr_get_u32(netif_ip4_addr(netif_default)));
-	mc_tso_put32(f + 30, ip4_addr_get_u32(dst));
+	/* IPv4 addresses from lwIP are already in network byte order;
+	 * copy them directly instead of byte-swapping. [Ticket 9c0993b3d5] */
+	{
+		uint32_t src_ip =
+		    ip4_addr_get_u32(netif_ip4_addr(netif_default));
+		uint32_t dst_ip = ip4_addr_get_u32(dst);
+
+		memcpy(f + 26, &src_ip, 4);
+		memcpy(f + 30, &dst_ip, 4);
+	}
 	mc_tso_put16(f + 24,
 		     mc_tso_csum_finish(mc_tso_csum_add(f + 14, 20, 0)));
 
@@ -767,6 +777,9 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 	static bool baseline[MC_MAX_WORKERS];
 	static ip4_addr_t dst[MC_MAX_WORKERS];
 	const struct eth_addr *mac = NULL;
+#if CONFIG_APPHTTPREPLYMC_TSO_PROBE_SELF
+	struct eth_addr self_mac;
+#endif
 	struct uk_netdev *dev;
 	struct lwip_core_state *cs;
 	unsigned int i;
@@ -792,6 +805,10 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 		       "requests\n",
 		       core, (unsigned long)mc_workers[core].req_count);
 	}
+
+	dev = mc_ena_netdev();
+	if (!dev || !netif_default)
+		return;
 
 	if (!pending[core]) {
 #if CONFIG_APPHTTPREPLYMC_TSO_PROBE_SELF
@@ -827,10 +844,6 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 	 * consumes its interval, so the loop cannot spam ARP. */
 	last[core] = now;
 
-	dev = mc_ena_netdev();
-	if (!dev || !netif_default)
-		return;
-
 	/* Baseline device counters before the first frame. [Ticket
 	 * b18e3ff663] */
 	if (sent[core] == 0 && !baseline[core]) {
@@ -842,7 +855,6 @@ static void mc_tso_probe_tick(__nsec now, unsigned int core)
 #if CONFIG_APPHTTPREPLYMC_TSO_PROBE_SELF
 	{
 		/* Hairpin mode: destination MAC is the NIC own MAC. */
-		static struct eth_addr self_mac;
 		const struct uk_hwaddr *own = uk_netdev_hwaddr_get(dev);
 
 		if (own) {
@@ -1236,7 +1248,9 @@ static int handle_readable(struct worker_ctx *w, int fd)
 	}
 
 	/* A full carry already fills the read buffer: parse it as
-	 * is. The r <= 0 branch then stores it back unchanged. */
+	 * is. On EAGAIN with carried bytes, fall through into the
+	 * parse loop instead of re-storing carry and stalling.
+	 * [Ticket 9b66100a2b] */
 	if (len >= MC_RECVBUF_SIZE - 1) {
 		r = -1;
 		errno = EAGAIN;
@@ -1247,13 +1261,11 @@ static int handle_readable(struct worker_ctx *w, int fd)
 		if (r == 0 ||
 		    (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK))
 			return -1;
-		if (c && len) {
-			memcpy(c->carry, buf, len);
-			c->carry_len = (uint16_t)len;
-		}
-		return 0;
+		if (len == 0)
+			return 0;
+	} else {
+		len += (size_t)r;
 	}
-	len += (size_t)r;
 
 #if CONFIG_APPHTTPREPLYMC_NETLOG
 	if (len >= 10 && strncmp(buf, "GET /__log", 10) == 0) {
@@ -2007,26 +2019,22 @@ static __noreturn void mc_secondary_main(void *arg)
 	/*
 	 * Give this init context the same facilities uk_sys_init()
 	 * gives the BSP context: a UKTLS area and an auxiliary stack.
-	 * A posix thread created later on this scheduler asserts that
-	 * its creating context carries UKTLS. [Ticket 25834da0d9]
+	 * The BSP pre-allocated both buffers before uk_lcpu_start() so
+	 * APs do not race on the unlocked default uk_allocbbuddy heap.
+	 * [Ticket 25834da0d9] [Ticket 72b372ff1c]
 	 */
 	{
-		struct uk_alloc *a = uk_alloc_get_default();
 		struct ukarch_auxspcb *auxspcb;
-		void *tls, *auxstack;
+		void *tls = mc_ap_tls[cpu];
+		void *auxstack = mc_ap_auxstack[cpu];
 		__uptr uktlsp, auxsp;
 
-		tls = uk_memalign(a, ukarch_tls_area_align(),
-				  ukarch_tls_area_size());
-		if (!tls)
+		if (!tls || !auxstack)
 			uk_lcpu_halt();
 		ukarch_tls_area_init(tls);
 		uktlsp = ukarch_tls_tlsp(tls);
 		uk_lcpu_tlsp_set(uktlsp);
 
-		auxstack = uk_memalign(a, UKARCH_AUXSP_ALIGN, 0x800u);
-		if (!auxstack)
-			uk_lcpu_halt();
 		auxsp = ukarch_gen_sp(auxstack, 0x800u);
 		ukarch_auxsp_init(auxsp);
 		auxspcb = ukarch_auxsp_get_cb(auxsp);
@@ -2084,6 +2092,28 @@ static void mc_boot_secondary_cores(void)
 		memset(stk, 0, 16384);
 
 		/*
+		 * Pre-allocate this AP's UKTLS area and auxiliary stack
+		 * on the BSP so APs never race on the unlocked default
+		 * allocator. [Ticket 72b372ff1c]
+		 */
+		mc_ap_tls[i] = uk_memalign(a, ukarch_tls_area_align(),
+					   ukarch_tls_area_size());
+		mc_ap_auxstack[i] = uk_memalign(a, UKARCH_AUXSP_ALIGN, 0x800u);
+		if (!mc_ap_tls[i] || !mc_ap_auxstack[i]) {
+			printf("httpreply-mc: [ERR] tls/auxstack alloc failed "
+			       "for lcpu %u\n",
+			       (unsigned)i);
+			uk_free(a, mc_ap_tls[i]);
+			uk_free(a, mc_ap_auxstack[i]);
+			mc_ap_tls[i] = NULL;
+			mc_ap_auxstack[i] = NULL;
+			uk_free(a, stk);
+			continue;
+		}
+		memset(mc_ap_tls[i], 0, ukarch_tls_area_size());
+		memset(mc_ap_auxstack[i], 0, 0x800u);
+
+		/*
 		 * Create and register this AP's scheduler here, on
 		 * the BSP only, and publish it before the release.
 		 * uk_sched_register() changes the global scheduler
@@ -2096,6 +2126,11 @@ static void mc_boot_secondary_cores(void)
 			printf("httpreply-mc: [ERR] schedcoop create failed "
 			       "for lcpu %u\n",
 			       (unsigned)i);
+			uk_free(a, mc_ap_tls[i]);
+			uk_free(a, mc_ap_auxstack[i]);
+			mc_ap_tls[i] = NULL;
+			mc_ap_auxstack[i] = NULL;
+			uk_free(a, stk);
 			continue;
 		}
 		mc_cpu_sched[i] = sec_s;
@@ -2125,9 +2160,12 @@ static void mc_boot_secondary_cores(void)
 		}
 
 		rc = uk_lcpu_start(ap_idx, &started, ap_sp, ap_entry, 0);
-		if (rc != 0)
+		if (rc != 0) {
 			printf("httpreply-mc: [ERR] uk_lcpu_start failed: %d\n",
 			       rc);
+			for (j = started; j < num_aps; j++)
+				mc_cpu_sched[ap_idx[j]] = NULL;
+		}
 
 		for (j = 0; j < started; j++) {
 			struct uk_lcpu *lcpu =
@@ -2153,6 +2191,7 @@ static void mc_boot_secondary_cores(void)
 				printf("httpreply-mc: [WARN] lcpu %u did not "
 				       "come online\n",
 				       (unsigned)ap_idx[j]);
+				mc_cpu_sched[ap_idx[j]] = NULL;
 				continue;
 			}
 
@@ -2353,18 +2392,15 @@ int main(int argc, char **argv)
 
 		if (ws == NULL) {
 			/*
-			 * Worker i polls queue pair i. On another CPU it
-			 * shares a lock-free per-core heap with that CPU's
-			 * worker. Say so now instead of faulting later.
-			 * [Ticket f47bdd0ed1]
+			 * Worker i polls queue pair i. Scheduling it on
+			 * core 0 would share a lock-free per-core heap
+			 * with core 0's worker. Skip it instead.
+			 * [Ticket f47bdd0ed1] [Ticket 72b372ff1c]
 			 */
-			if (mc_core_has_percore_alloc(i))
-				printf(
-				    "httpreply-mc: [WARN] core %d has no "
-				    "scheduler: "
-				    "worker %d will not run on its own CPU\n",
-				    i, i);
-			ws = uk_sched_current();
+			printf("httpreply-mc: [WARN] core %d has no "
+			       "scheduler: skipping worker %d\n",
+			       i, i);
+			continue;
 		}
 
 		th = uk_sched_thread_create(ws, worker_thread, &mc_workers[i],
