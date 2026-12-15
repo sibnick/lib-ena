@@ -88,7 +88,8 @@ uint64_t ena_pci_bar_get(const struct ena_pci_cfg_io *io,
 	uint32_t lo = io->read32(io->ctx, b->bus, b->dev, b->func, reg);
 	uint64_t addr = (uint64_t)(lo & ~0x0Fu);
 
-	if (ena_pci_bar_type(lo) == ENA_PCI_BAR_MEM64)
+	if (ena_pci_bar_type(lo) == ENA_PCI_BAR_MEM64 &&
+	    reg <= ENA_DEV_REG_BAR0 + 16u)
 		addr |= (uint64_t)io->read32(io->ctx, b->bus, b->dev, b->func,
 					     reg + 4u)
 			<< 32;
@@ -102,6 +103,9 @@ uint64_t ena_pci_bar_size_of(const struct ena_pci_cfg_io *io,
 	uint32_t hi_orig = 0;
 	uint32_t mask_lo, mask_hi = 0;
 	int bar64 = (ena_pci_bar_type(lo_orig) == ENA_PCI_BAR_MEM64);
+
+	if (bar64 && reg > ENA_DEV_REG_BAR0 + 16u)
+		return 0;
 
 	/* The all-ones write makes the device report its decode mask.
 	 * It is safe before Memory Space is enabled, same rule as the
@@ -176,6 +180,8 @@ uint64_t ena_mem_first_free(const struct ena_mem_range *occ, int n,
 	for (iter = 0; iter <= n; iter++) {
 		int moved = 0;
 
+		if (cand > UINT64_MAX - size)
+			return 0;
 		if (max_end != 0 && cand + size > max_end)
 			return 0;
 
@@ -212,14 +218,6 @@ static int fn_present(const struct ena_pci_cfg_io *io, uint8_t bus, uint8_t dev,
 	return 1;
 }
 
-/* True when one config function is a PCI-to-PCI bridge. */
-static int bridge_present(const struct ena_pci_cfg_io *io, uint8_t bus,
-			  uint8_t dev, uint8_t func, uint32_t *hdr_type)
-{
-	return fn_present(io, bus, dev, func, hdr_type) &&
-	       (*hdr_type & 0x7Fu) == 0x01u;
-}
-
 static int chain_walk(const struct ena_pci_cfg_io *io, uint8_t bus,
 		      uint8_t target, struct ena_pci_bdf *chain, int max,
 		      int idx)
@@ -232,7 +230,7 @@ static int chain_walk(const struct ena_pci_cfg_io *io, uint8_t bus,
 	for (dev = 0; dev < 32; dev++) {
 		uint32_t htype;
 
-		if (!bridge_present(io, bus, dev, 0, &htype))
+		if (!fn_present(io, bus, dev, 0, &htype))
 			continue;
 		nfunc = (htype & 0x80u) ? 8 : 1;
 
@@ -240,8 +238,9 @@ static int chain_walk(const struct ena_pci_cfg_io *io, uint8_t bus,
 			uint32_t buses, sec, sub;
 			int ret;
 
-			if (func > 0 &&
-			    !bridge_present(io, bus, dev, func, &htype))
+			if (func > 0 && !fn_present(io, bus, dev, func, &htype))
+				continue;
+			if ((htype & 0x7Fu) != 0x01u)
 				continue;
 
 			buses = io->read32(io->ctx, bus, dev, func,
@@ -308,29 +307,34 @@ int ena_pci_bridge_chain_up(const struct ena_pci_cfg_io *io, uint8_t first_bus,
 		return -1;
 
 	while (n < max && n <= ENA_PCI_BAR_MAX_HOPS) {
-		uint8_t bus, dev, func, nfunc;
+		unsigned int bus;
+		uint8_t dev, func, nfunc;
 		int hit = 0;
 
-		for (bus = first_bus; bus <= last_bus && !hit; bus++) {
+		for (bus = first_bus; bus <= (unsigned int)last_bus && !hit;
+		     bus++) {
 			for (dev = 0; dev < 32 && !hit; dev++) {
 				uint32_t htype;
 
-				if (!bridge_present(io, bus, dev, 0, &htype))
+				if (!fn_present(io, (uint8_t)bus, dev, 0,
+						&htype))
 					continue;
 				nfunc = (htype & 0x80u) ? 8 : 1;
 
 				for (func = 0; func < nfunc; func++) {
 					uint32_t buses, pri, sec;
-					struct ena_pci_bdf br = {bus, dev,
-								 func};
+					struct ena_pci_bdf br = {(uint8_t)bus,
+								 dev, func};
 
 					if (func > 0 &&
-					    !bridge_present(io, bus, dev, func,
-							    &htype))
+					    !fn_present(io, (uint8_t)bus, dev,
+							func, &htype))
 						continue;
-					buses =
-					    io->read32(io->ctx, bus, dev, func,
-						       ENA_BRIDGE_REG_BUS_NUMS);
+					if ((htype & 0x7Fu) != 0x01u)
+						continue;
+					buses = io->read32(
+					    io->ctx, (uint8_t)bus, dev, func,
+					    ENA_BRIDGE_REG_BUS_NUMS);
 					pri = buses & 0xFFu;
 					sec = (buses >> 8) & 0xFFu;
 					if (sec != cur || sec == 0 ||
@@ -380,8 +384,16 @@ static void bridge_win_decode(const struct ena_pci_cfg_io *io,
 		s |= (uint64_t)base_hi << 32;
 		e |= ((uint64_t)limit_hi) << 32;
 	}
+	/* Base above limit is a disabled window. All-zero base and limit
+	 * is the reset default. [Ticket f37cf5d2ff] */
+	if (s > e || ((base16 & 0xFFF0u) == 0 && (limit16 & 0xFFF0u) == 0 &&
+		      (!(base16 & 0x1u) || (base_hi == 0 && limit_hi == 0)))) {
+		*start = 0;
+		*end = 0;
+		return;
+	}
 	*start = s;
-	*end = e + 1;
+	*end = (e == UINT64_MAX) ? UINT64_MAX : (e + 1);
 }
 
 /* Decode one bridge memory (non-prefetchable) window at 0x20. The
@@ -433,16 +445,21 @@ void ena_pci_bridge_open_win(const struct ena_pci_cfg_io *io,
 	uint64_t s, e, base, limit;
 	uint32_t base16, limit16, cmd;
 
-	bridge_win_decode(io, br, &s, &e);
-	if (s <= start && e >= end)
+	if (end <= start)
 		return;
 
-	/* Widen over anything already open. The c7a chain bridges
-	 * carry a firmware prefetch range (0x1a2000000 and up on
-	 * launch 1), and a plain overwrite would cut it off for
-	 * devices below the bridge. Keep both ranges. The reset
-	 * default decodes as [0, 1 MiB): treat it as closed, like
-	 * the memory window decode. [Ticket 43fddb4065] */
+	bridge_win_decode(io, br, &s, &e);
+	if (e != 0 && s <= start && e >= end) {
+		cmd = io->read32(io->ctx, br->bus, br->dev, br->func,
+				 ENA_DEV_REG_COMMAND);
+		if (!(cmd & ENA_PCI_CMD_MEM))
+			io->write32(io->ctx, br->bus, br->dev, br->func,
+				    ENA_DEV_REG_COMMAND,
+				    (cmd & 0xFFFFu) | ENA_PCI_CMD_MEM);
+		return;
+	}
+
+	/* Widen over anything already open. [Ticket 43fddb4065] */
 	base = start;
 	limit = align_up(end, ENA_PCI_BAR_WIN_GRAN) - 1;
 	if (e != 0 && !(s == 0 && e <= ENA_PCI_BAR_WIN_GRAN)) {
@@ -452,21 +469,24 @@ void ena_pci_bridge_open_win(const struct ena_pci_cfg_io *io,
 			limit = e - 1;
 	}
 
-	base16 = (uint32_t)((base >> 16) | 0x1u);
-	limit16 = (uint32_t)((limit >> 16) | 0x1u);
+	/* Mask address bits 31:20 (register bits 15:4) so reserved RO
+	 * bits 3:1 stay zero. Write high dwords before low base/limit.
+	 * [Ticket f37cf5d2ff] */
+	base16 = (uint32_t)(((base >> 16) & 0xFFF0u) | 0x1u);
+	limit16 = (uint32_t)(((limit >> 16) & 0xFFF0u) | 0x1u);
 
-	io->write32(io->ctx, br->bus, br->dev, br->func,
-		    ENA_BRIDGE_REG_PREF_BASE,
-		    (base16 & 0xFFFFu) | ((limit16 & 0xFFFFu) << 16));
 	io->write32(io->ctx, br->bus, br->dev, br->func,
 		    ENA_BRIDGE_REG_PREF_BASE_HI, (uint32_t)(base >> 32));
 	io->write32(io->ctx, br->bus, br->dev, br->func,
 		    ENA_BRIDGE_REG_PREF_LIMIT_HI, (uint32_t)(limit >> 32));
+	io->write32(io->ctx, br->bus, br->dev, br->func,
+		    ENA_BRIDGE_REG_PREF_BASE,
+		    (base16 & 0xFFFFu) | ((limit16 & 0xFFFFu) << 16));
 
 	cmd = io->read32(io->ctx, br->bus, br->dev, br->func,
 			 ENA_DEV_REG_COMMAND);
 	io->write32(io->ctx, br->bus, br->dev, br->func, ENA_DEV_REG_COMMAND,
-		    cmd | ENA_PCI_CMD_MEM);
+		    (cmd & 0xFFFFu) | ENA_PCI_CMD_MEM);
 }
 
 int ena_pci_bridge_mem_win_covers(const struct ena_pci_cfg_io *io,
@@ -476,7 +496,7 @@ int ena_pci_bridge_mem_win_covers(const struct ena_pci_cfg_io *io,
 	uint64_t s, e;
 
 	bridge_mem_win_decode(io, br, &s, &e);
-	return (s <= start && e >= end);
+	return (e != 0 && s <= start && e >= end);
 }
 
 int ena_pci_bridge_mem_win_open(const struct ena_pci_cfg_io *io,
@@ -486,9 +506,19 @@ int ena_pci_bridge_mem_win_open(const struct ena_pci_cfg_io *io,
 	uint64_t s, e, base, limit;
 	uint32_t cmd, val, base12, limit12;
 
+	if (end <= start)
+		return 0;
+
 	bridge_mem_win_decode(io, br, &s, &e);
-	if (s <= start && e >= end)
+	if (e != 0 && s <= start && e >= end) {
+		cmd = io->read32(io->ctx, br->bus, br->dev, br->func,
+				 ENA_DEV_REG_COMMAND);
+		if (!(cmd & ENA_PCI_CMD_MEM))
+			io->write32(io->ctx, br->bus, br->dev, br->func,
+				    ENA_DEV_REG_COMMAND,
+				    (cmd & 0xFFFFu) | ENA_PCI_CMD_MEM);
 		return 1;
+	}
 
 	/* Widen over anything already open. The aperture must
 	 * decode, and a range firmware left for a device below the
@@ -515,7 +545,7 @@ int ena_pci_bridge_mem_win_open(const struct ena_pci_cfg_io *io,
 	cmd = io->read32(io->ctx, br->bus, br->dev, br->func,
 			 ENA_DEV_REG_COMMAND);
 	io->write32(io->ctx, br->bus, br->dev, br->func, ENA_DEV_REG_COMMAND,
-		    cmd | ENA_PCI_CMD_MEM);
+		    (cmd & 0xFFFFu) | ENA_PCI_CMD_MEM);
 
 	if (ena_pci_bridge_mem_win_covers(io, br, start, end))
 		return 1;
@@ -561,8 +591,17 @@ int ena_pci_bar_place(const struct ena_pci_cfg_io *io,
 		      uint64_t addr[6])
 {
 	uint64_t cur = aperture;
-	uint64_t ap_end = aperture + ap_size;
-	int i, placed = 0;
+	uint64_t ap_end;
+	uint32_t saved_lo[6] = {0}, saved_hi[6] = {0};
+	int saved_type[6] = {0};
+	int i, j, placed = 0, err = 0;
+
+	if (aperture > UINT64_MAX - ap_size)
+		return -ENOSPC;
+	ap_end = aperture + ap_size;
+
+	for (i = 0; i < 6; i++)
+		addr[i] = 0;
 
 	for (i = 0; i < 6; i++) {
 		uint32_t reg = ENA_DEV_REG_BAR0 + (uint32_t)i * 4u;
@@ -571,18 +610,34 @@ int ena_pci_bar_place(const struct ena_pci_cfg_io *io,
 		int type = ena_pci_bar_type(orig);
 		uint64_t align, a, rb;
 
-		addr[i] = 0;
 		if (size[i] == 0)
 			continue;
 		if (type != ENA_PCI_BAR_MEM32 && type != ENA_PCI_BAR_MEM64)
 			continue;
+		if (type == ENA_PCI_BAR_MEM64 && i >= 5) {
+			err = -EINVAL;
+			goto rollback;
+		}
 
 		align = next_pow2(size[i]);
 		if (align < ENA_PCI_BAR_MIN_ALIGN)
 			align = ENA_PCI_BAR_MIN_ALIGN;
 		a = align_up(cur, align);
-		if (a + size[i] > ap_end)
-			return -ENOSPC;
+		if (a < cur || a > UINT64_MAX - size[i] ||
+		    a + size[i] > ap_end) {
+			err = -ENOSPC;
+			goto rollback;
+		}
+		if (type == ENA_PCI_BAR_MEM32 && a + size[i] > ENA_PCI_BAR_4G) {
+			err = -ENOSPC;
+			goto rollback;
+		}
+
+		saved_lo[i] = orig;
+		if (type == ENA_PCI_BAR_MEM64)
+			saved_hi[i] = io->read32(io->ctx, b->bus, b->dev,
+						 b->func, reg + 4u);
+		saved_type[i] = type;
 
 		/* Keep the type bits the device reports. The
 		 * hardware ignores writes to them, but keeping them
@@ -594,14 +649,34 @@ int ena_pci_bar_place(const struct ena_pci_cfg_io *io,
 				    (uint32_t)(a >> 32));
 
 		rb = ena_pci_bar_get(io, b, reg);
-		if (rb != a)
-			return -EIO;
+		if (rb != a) {
+			err = -EIO;
+			goto rollback;
+		}
 
 		addr[i] = a;
 		cur = a + size[i];
 		placed++;
+		if (type == ENA_PCI_BAR_MEM64)
+			i++;
 	}
 	return placed;
+
+rollback:
+	/* Restore any BARs already modified before returning the error.
+	 * [Ticket f37cf5d2ff] */
+	for (j = 0; j < 6; j++) {
+		uint32_t reg = ENA_DEV_REG_BAR0 + (uint32_t)j * 4u;
+
+		addr[j] = 0;
+		if (saved_type[j] == 0)
+			continue;
+		io->write32(io->ctx, b->bus, b->dev, b->func, reg, saved_lo[j]);
+		if (saved_type[j] == ENA_PCI_BAR_MEM64)
+			io->write32(io->ctx, b->bus, b->dev, b->func, reg + 4u,
+				    saved_hi[j]);
+	}
+	return err;
 }
 
 #ifdef __Unikraft__
@@ -732,7 +807,8 @@ static void bar_dump_bridge_tree(const struct ena_pci_cfg_io *io,
 	struct ena_pci_bdf found[ENA_BTREE_MAX];
 	char *p = s_btree_line;
 	int room = (int)sizeof(s_btree_line);
-	uint8_t max_bus, bus, dev, func, nfunc;
+	uint8_t max_bus, dev, func, nfunc;
+	unsigned int bus;
 	int i, j, nfound = 0, total = 0, dup;
 
 	if (s_btree_done)
@@ -740,24 +816,28 @@ static void bar_dump_bridge_tree(const struct ena_pci_cfg_io *io,
 	s_btree_done = 1;
 
 	max_bus = ena_pci_ecam_max_bus();
-	for (bus = 1; bus <= max_bus; bus++) {
+	for (bus = 0; bus <= (unsigned int)max_bus; bus++) {
 		for (dev = 0; dev < 32; dev++) {
 			uint32_t htype;
 
-			if (!bridge_present(io, bus, dev, 0, &htype))
+			if (!fn_present(io, (uint8_t)bus, dev, 0, &htype))
 				continue;
 			nfunc = (htype & 0x80u) ? 8 : 1;
 
 			for (func = 0; func < nfunc; func++) {
 				uint32_t buses;
-				struct ena_pci_bdf br = {bus, dev, func};
+				struct ena_pci_bdf br = {(uint8_t)bus, dev,
+							 func};
 				uint64_t ms, me, pw_s, pw_e;
 
-				if (func > 0 &&
-				    !bridge_present(io, bus, dev, func, &htype))
+				if (func > 0 && !fn_present(io, (uint8_t)bus,
+							    dev, func, &htype))
 					continue;
-				buses = io->read32(io->ctx, bus, dev, func,
-						   ENA_BRIDGE_REG_BUS_NUMS);
+				if ((htype & 0x7Fu) != 0x01u)
+					continue;
+				buses =
+				    io->read32(io->ctx, (uint8_t)bus, dev, func,
+					       ENA_BRIDGE_REG_BUS_NUMS);
 				bridge_mem_win_decode(io, &br, &ms, &me);
 				bridge_win_decode(io, &br, &pw_s, &pw_e);
 				ena_info(
@@ -847,6 +927,7 @@ static int collect_memmap(struct ena_mem_range *occ, int max)
  * extents, and the BARs the firmware already assigned on the host
  * buses 0 to 3. */
 static int collect_avoids(const struct ena_pci_cfg_io *io,
+			  const struct ena_pci_bdf *skip,
 			  struct ena_mem_range *occ, int n, int max)
 {
 	static const uint64_t fixed[][2] = {
@@ -870,60 +951,79 @@ static int collect_avoids(const struct ena_pci_cfg_io *io,
 		n++;
 	}
 
-	/* Size the host-bus BARs with Memory Space cleared, so no
-	 * live device decodes the all-ones probe. The restore puts
-	 * the firmware values back. [Ticket 6be168f7ea] */
-	for (bus = 0; bus <= 3; bus++) {
-		for (dev = 0; dev < 32 && n < max; dev++) {
-			uint32_t htype;
+	/* Size assigned BARs across all ECAM buses with Memory Space
+	 * cleared, skipping the target device itself. [Ticket f37cf5d2ff] */
+	{
+		unsigned int max_bus = (unsigned int)ena_pci_ecam_max_bus();
+		unsigned int bus_u;
 
-			if (!fn_present(io, bus, dev, 0, &htype))
-				continue;
-			nfunc = (htype & 0x80u) ? 8 : 1;
+		for (bus_u = 0; bus_u <= max_bus && n < max; bus_u++) {
+			bus = (uint8_t)bus_u;
+			for (dev = 0; dev < 32 && n < max; dev++) {
+				uint32_t htype;
 
-			for (func = 0; func < nfunc && n < max; func++) {
-				struct ena_pci_bdf h = {bus, dev, func};
-				uint32_t cmd;
-				int k;
-
-				if (func > 0 &&
-				    !fn_present(io, bus, dev, func, &htype))
+				if (!fn_present(io, bus, dev, 0, &htype))
 					continue;
-				if ((htype & 0x7Fu) != 0x00u)
-					continue; /* skip bridges */
+				nfunc = (htype & 0x80u) ? 8 : 1;
 
-				cmd = io->read32(io->ctx, bus, dev, func,
-						 ENA_DEV_REG_COMMAND);
-				io->write32(io->ctx, bus, dev, func,
-					    ENA_DEV_REG_COMMAND,
-					    cmd & ~ENA_PCI_CMD_MEM);
-				for (k = 0; k < 6 && n < max; k++) {
-					uint32_t reg =
-					    ENA_DEV_REG_BAR0 + (uint32_t)k * 4u;
-					uint32_t lo = io->read32(
-					    io->ctx, bus, dev, func, reg);
-					int type = ena_pci_bar_type(lo);
-					uint64_t sz, a;
+				for (func = 0; func < nfunc && n < max;
+				     func++) {
+					struct ena_pci_bdf h = {bus, dev, func};
+					uint32_t cmd;
+					int k;
 
-					if (type != ENA_PCI_BAR_MEM32 &&
-					    type != ENA_PCI_BAR_MEM64)
+					if (skip && bus == skip->bus &&
+					    dev == skip->dev &&
+					    func == skip->func)
 						continue;
-					a = ena_pci_bar_get(io, &h, reg);
-					if (a == 0)
+					if (func > 0 &&
+					    !fn_present(io, bus, dev, func,
+							&htype))
 						continue;
-					sz = ena_pci_bar_size_of(io, &h, reg);
-					if (sz == 0)
-						continue;
-					if (type == ENA_PCI_BAR_MEM64)
-						k++;
-					occ[n].start = a;
-					occ[n].end = a + sz;
-					occ[n].is_ram =
-					    0; /* MMIO, avoid only */
-					n++;
+					if ((htype & 0x7Fu) != 0x00u)
+						continue; /* skip bridges */
+
+					cmd =
+					    io->read32(io->ctx, bus, dev, func,
+						       ENA_DEV_REG_COMMAND);
+					io->write32(io->ctx, bus, dev, func,
+						    ENA_DEV_REG_COMMAND,
+						    (cmd & 0xFFFFu) &
+							~ENA_PCI_CMD_MEM);
+					for (k = 0; k < 6 && n < max; k++) {
+						uint32_t reg =
+						    ENA_DEV_REG_BAR0 +
+						    (uint32_t)k * 4u;
+						uint32_t lo =
+						    io->read32(io->ctx, bus,
+							       dev, func, reg);
+						int type = ena_pci_bar_type(lo);
+						uint64_t sz, a;
+
+						if (type != ENA_PCI_BAR_MEM32 &&
+						    type != ENA_PCI_BAR_MEM64)
+							continue;
+						if (type == ENA_PCI_BAR_MEM64 &&
+						    k >= 5)
+							break;
+						a = ena_pci_bar_get(io, &h,
+								    reg);
+						sz = a ? ena_pci_bar_size_of(
+							     io, &h, reg)
+						       : 0;
+						if (type == ENA_PCI_BAR_MEM64)
+							k++;
+						if (a == 0 || sz == 0)
+							continue;
+						occ[n].start = a;
+						occ[n].end = a + sz;
+						occ[n].is_ram = 0;
+						n++;
+					}
+					io->write32(io->ctx, bus, dev, func,
+						    ENA_DEV_REG_COMMAND,
+						    cmd & 0xFFFFu);
 				}
-				io->write32(io->ctx, bus, dev, func,
-					    ENA_DEV_REG_COMMAND, cmd);
 			}
 		}
 	}
@@ -939,7 +1039,8 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 	struct ena_pci_bdf chain[8];
 	int nchain = -1, nocc, i, placed, want64 = 1, have = 0;
 	int mem_ok = 0, mem_try = 0;
-	uint64_t total = 0, ap = 0, ap_size, align = 0, top_ram;
+	uint64_t total = 0, ap = 0, ap_size, ap_align = ENA_PCI_BAR_WIN_GRAN;
+	uint64_t align = 0, top_ram;
 	uint8_t root;
 
 	if (!ena_pci_bar_needs_assign(&io, b))
@@ -955,6 +1056,8 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 		size[i] = 0;
 		if (type != ENA_PCI_BAR_MEM32 && type != ENA_PCI_BAR_MEM64)
 			continue;
+		if (type == ENA_PCI_BAR_MEM64 && i >= 5)
+			break;
 		sz = ena_pci_bar_size_of(&io, b, reg);
 		size[i] = sz;
 		if (type == ENA_PCI_BAR_MEM64)
@@ -962,6 +1065,8 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 		if (sz == 0)
 			continue;
 		have = 1;
+		if (next_pow2(sz) > ap_align)
+			ap_align = next_pow2(sz);
 		if (type != ENA_PCI_BAR_MEM64)
 			want64 = 0;
 	}
@@ -973,12 +1078,11 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 
 	/* 2. Pick the aperture: never RAM, never ECAM, never a
 	 * fixed legacy block, never a BAR the firmware assigned,
-	 * and below 4 GiB when any BAR is 32-bit. The aperture
-	 * needs the 1 MiB bridge granularity, not a power-of-two
-	 * size: a bridge window decodes any base and limit at that
-	 * granularity. */
+	 * and below 4 GiB when any BAR is 32-bit. Align to the
+	 * larger of the 1 MiB bridge granularity and the largest
+	 * BAR alignment. [Ticket f37cf5d2ff] */
 	nocc = collect_memmap(occ, ENA_BAR_AVOID_MAX - 64);
-	nocc = collect_avoids(&io, occ, nocc, ENA_BAR_AVOID_MAX);
+	nocc = collect_avoids(&io, b, occ, nocc, ENA_BAR_AVOID_MAX);
 	top_ram = ena_mem_top(occ, nocc, 1);
 
 	if (total < ENA_PCI_BAR_MIN_APERTURE)
@@ -989,13 +1093,12 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 		    top_ram > ENA_PCI_BAR_4G ? top_ram : ENA_PCI_BAR_4G;
 
 		ap = ena_mem_first_free(occ, nocc, ap_size,
-					align_up(low, ENA_PCI_BAR_WIN_GRAN), 0,
-					ENA_PCI_BAR_WIN_GRAN, &align);
+					align_up(low, ap_align), 0, ap_align,
+					&align);
 	}
 	if (ap == 0)
-		ap = ena_mem_first_free(occ, nocc, ap_size,
-					ENA_PCI_BAR_WIN_GRAN, ENA_PCI_BAR_4G,
-					ENA_PCI_BAR_WIN_GRAN, &align);
+		ap = ena_mem_first_free(occ, nocc, ap_size, ap_align,
+					ENA_PCI_BAR_4G, ap_align, &align);
 	if (ap == 0) {
 		bar_fail("no free aperture in memory map");
 		return -ENOSPC;
@@ -1038,13 +1141,11 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 				 (unsigned)chain[i].bus, (unsigned)chain[i].dev,
 				 (unsigned)chain[i].func, (unsigned long)ap,
 				 (unsigned long)ap_size);
-			ena_pci_bridge_open_win(&io, &chain[i], ap,
-						ap + ap_size);
 			if (ap + ap_size <= ENA_PCI_BAR_4G) {
-				/* The 32-bit BARs are not
-				 * prefetchable. They route only
-				 * through the memory window, so
-				 * open it too. [Ticket 43fddb4065] */
+				/* 32-bit apertures route through the
+				 * non-prefetchable memory window only.
+				 * Do not open the prefetchable window
+				 * over the same range. [Ticket f37cf5d2ff] */
 				mem_try++;
 				if (ena_pci_bridge_mem_win_open(
 					&io, &chain[i], ap, ap + ap_size))
@@ -1056,6 +1157,9 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 						 (unsigned)chain[i].bus,
 						 (unsigned)chain[i].dev,
 						 (unsigned)chain[i].func);
+			} else {
+				ena_pci_bridge_open_win(&io, &chain[i], ap,
+							ap + ap_size);
 			}
 		}
 	}

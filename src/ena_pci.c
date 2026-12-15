@@ -239,7 +239,22 @@ void ena_pci_remove_dev(struct pci_device *pdev)
 	ena_info("pci: device removed");
 }
 
-static int ena_pci_add_dev(struct pci_device *pdev)
+static static int ena_pci_is_bound(uint8_t bus, uint8_t dev, uint8_t func)
+{
+	int i;
+
+	for (i = 0; i < ENA_PCI_MAX_DEVS; i++) {
+		struct ena_uk_device *old = s_edevs[i];
+
+		if (old && old->pdev && old->pdev->addr.bus == bus &&
+		    old->pdev->addr.devid == dev &&
+		    old->pdev->addr.function == func)
+			return 1;
+	}
+	return 0;
+}
+
+int ena_pci_add_dev(struct pci_device *pdev)
 {
 	struct ena_uk_device *edev;
 	void *bar0;
@@ -365,6 +380,9 @@ static int ena_pci_add_dev(struct pci_device *pdev)
 	ret = ena_admin_init(&edev->adapter, 32, 32, 32);
 	if (ret) {
 		ena_err("probe: admin init failed (%d)", ret);
+		if (edev->bar2_vaddr)
+			ena_pci_unmap_bar(edev->bar2_vaddr);
+		ena_pci_unmap_bar(edev->bar0_vaddr);
 		uk_free(uk_alloc_get_default(), edev);
 		return ret;
 	}
@@ -375,6 +393,9 @@ static int ena_pci_add_dev(struct pci_device *pdev)
 	if (ret) {
 		ena_err("probe: init run failed (%d)", ret);
 		ena_admin_fini(&edev->adapter);
+		if (edev->bar2_vaddr)
+			ena_pci_unmap_bar(edev->bar2_vaddr);
+		ena_pci_unmap_bar(edev->bar0_vaddr);
 		uk_free(uk_alloc_get_default(), edev);
 		return ret;
 	}
@@ -462,6 +483,13 @@ int ena_pci_ecam_enumerate_from(volatile void *win, uint8_t start_bus,
 		uint32_t subsys;
 		uint32_t irq;
 
+		if (ena_pci_is_bound(hits[i].bus, hits[i].dev, hits[i].func)) {
+			ena_info("pci: ecam: %02x:%02x.%u already bound, skip",
+				 (unsigned)hits[i].bus, (unsigned)hits[i].dev,
+				 (unsigned)hits[i].func);
+			continue;
+		}
+
 		ena_info("pci: ecam: binding %02x:%02x.%u (%04x:%04x)",
 			 (unsigned)hits[i].bus, (unsigned)hits[i].dev,
 			 (unsigned)hits[i].func, hits[i].vendor_id,
@@ -484,8 +512,11 @@ int ena_pci_ecam_enumerate_from(volatile void *win, uint8_t start_bus,
 		pdev->id.sub_class_id = (rev_class >> 16) & 0xFFu;
 		pdev->id.vendor_id = hits[i].vendor_id;
 		pdev->id.device_id = hits[i].device_id;
-		pdev->id.subsystem_vendor_id = (subsys >> 16) & 0xFFFFu;
-		pdev->id.subsystem_device_id = subsys & 0xFFFFu;
+		/* PCI config 0x2C: low 16 bits = Subsystem Vendor ID,
+		 * high 16 bits = Subsystem Device ID. 0x3C byte 0 =
+		 * Interrupt Line. [Ticket 900c11b67b] */
+		pdev->id.subsystem_vendor_id = subsys & 0xFFFFu;
+		pdev->id.subsystem_device_id = (subsys >> 16) & 0xFFFFu;
 
 		pdev->addr.domain = 0;
 		pdev->addr.bus = hits[i].bus;
@@ -494,7 +525,7 @@ int ena_pci_ecam_enumerate_from(volatile void *win, uint8_t start_bus,
 		pdev->drv = &ena_pci_drv;
 		pdev->state = PCI_DEVICE_STATE_RUNNING;
 		pdev->base = 0;
-		pdev->irq = (irq >> 24) & 0xFFu;
+		pdev->irq = irq & 0xFFu;
 
 #if defined(CONFIG_LIBENA_PCI_BAR_ASSIGN) && CONFIG_LIBENA_PCI_BAR_ASSIGN
 		/* UEFI on Nitro v4+ binds the ENA over ECAM with no
@@ -509,11 +540,15 @@ int ena_pci_ecam_enumerate_from(volatile void *win, uint8_t start_bus,
 			int ret_bar;
 
 			ret_bar = ena_pci_bar_try_assign(&bdf);
-			if (ret_bar)
-				ena_warn(
-				    "pci: ecam: bar assign failed (%d), probe "
-				    "will reject the device",
-				    ret_bar);
+			if (ret_bar < 0) {
+				ena_err("pci: ecam: bar assign failed (%d) for "
+					"%02x:%02x.%u, skipping bind",
+					ret_bar, (unsigned)hits[i].bus,
+					(unsigned)hits[i].dev,
+					(unsigned)hits[i].func);
+				uk_free(uk_alloc_get_default(), pdev);
+				continue;
+			}
 		}
 #endif
 
