@@ -287,52 +287,62 @@ def run_variant(label, kernel_path, out_dir):
                 print(f"[WARN] {label}: final console failed: {exc}")
         ids = [i for i in (target_id, client_id) if i]
         if ids:
-            run_cmd(
-                ["aws", "ec2", "terminate-instances", "--instance-ids"]
-                + ids
-                + ["--region", AWS_REGION]
-            )
-            while True:
-                d = run_cmd(
-                    ["aws", "ec2", "describe-instances", "--instance-ids"]
+            try:
+                run_cmd(
+                    ["aws", "ec2", "terminate-instances", "--instance-ids"]
                     + ids
-                    + [
-                        "--query",
-                        "Reservations[].Instances[].State.Name",
+                    + ["--region", AWS_REGION]
+                )
+                deadline = time.time() + 180
+                while time.time() < deadline:
+                    d = run_cmd(
+                        ["aws", "ec2", "describe-instances", "--instance-ids"]
+                        + ids
+                        + [
+                            "--query",
+                            "Reservations[].Instances[].State.Name",
+                            "--region",
+                            AWS_REGION,
+                            "--output",
+                            "json",
+                        ]
+                    )
+                    if all(s == "terminated" for s in json.loads(d)):
+                        print("[SUCCESS] Instances terminated.")
+                        break
+                    time.sleep(3)
+            except Exception as exc:
+                print(f"[WARN] {label}: terminate loop failed: {exc}")
+        if ami_id:
+            try:
+                run_cmd(
+                    [
+                        "aws",
+                        "ec2",
+                        "deregister-image",
+                        "--image-id",
+                        ami_id,
                         "--region",
                         AWS_REGION,
-                        "--output",
-                        "json",
                     ]
                 )
-                if all(s in ("terminated", "shutting-down") for s in json.loads(d)):
-                    print("[SUCCESS] Instances terminated.")
-                    break
-                time.sleep(3)
-        if ami_id:
-            run_cmd(
-                [
-                    "aws",
-                    "ec2",
-                    "deregister-image",
-                    "--image-id",
-                    ami_id,
-                    "--region",
-                    AWS_REGION,
-                ]
-            )
+            except Exception as exc:
+                print(f"[WARN] {label}: deregister-image failed: {exc}")
         if snapshot_id:
-            run_cmd(
-                [
-                    "aws",
-                    "ec2",
-                    "delete-snapshot",
-                    "--snapshot-id",
-                    snapshot_id,
-                    "--region",
-                    AWS_REGION,
-                ]
-            )
+            try:
+                run_cmd(
+                    [
+                        "aws",
+                        "ec2",
+                        "delete-snapshot",
+                        "--snapshot-id",
+                        snapshot_id,
+                        "--region",
+                        AWS_REGION,
+                    ]
+                )
+            except Exception as exc:
+                print(f"[WARN] {label}: delete-snapshot failed: {exc}")
         print(f"[{label}] Teardown complete.")
     return rows, soak, gate_failed
 

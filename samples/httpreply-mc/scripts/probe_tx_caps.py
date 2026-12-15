@@ -54,7 +54,7 @@ from run_ec2_verification import (  # noqa: E402
 
 SAMPLE_DIR = Path(__file__).resolve().parent.parent
 MARKER = "offload:"
-DATE_STR = time.strftime("%Y-%d-%m")
+DATE_STR = time.strftime("%Y-%m-%d")
 
 
 def console_once(iid):

@@ -86,7 +86,7 @@ static inline int tfb_contains_ci(const char *buf, size_t len,
 	if (n == 0 || len < n)
 		return 0;
 	for (i = 0; i + n <= len; i++) {
-		if (buf[i] != 'c' && buf[i] != 'C')
+		if (!tfb_ci_eq(buf[i], needle[0]))
 			continue;
 		for (j = 0; j < n; j++)
 			if (!tfb_ci_eq(buf[i + j], needle[j]))
@@ -136,6 +136,8 @@ static inline int tfb_parse_request(const char *buf, size_t len,
 
 	if (end == (size_t)-1)
 		return len >= TFB_MAX_HEAD ? -1 : 0;
+	if (end > TFB_MAX_HEAD)
+		return -1;
 
 	/* The request line must hold a method, a URI, and a version. */
 	for (i = 0; i + 1 < end; i++)
@@ -169,6 +171,12 @@ static inline int tfb_parse_request(const char *buf, size_t len,
 		req->route = TFB_ROUTE_LEGACY;
 	else
 		req->route = TFB_ROUTE_NOT_FOUND;
+
+	/* Reject requests carrying a body so pipelined parsing never
+	 * desyncs on unread body bytes. [Ticket 0927fa2537] */
+	if (tfb_contains_ci(buf, end, "\r\ntransfer-encoding:") ||
+	    tfb_contains_ci(buf, end, "\r\ncontent-length:"))
+		return -1;
 
 	/* Same close rule as the legacy path: close only when the
 	 * request says Connection: close. */

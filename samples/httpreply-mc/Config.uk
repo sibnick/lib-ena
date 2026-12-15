@@ -34,6 +34,7 @@ menuconfig APPHTTPREPLYMC
 
 config APPHTTPREPLYMC_LISTEN_PORT
 	int "TCP listen port for the HTTP server"
+	depends on APPHTTPREPLYMC
 	range 1 65535
 	default 8080
 	help

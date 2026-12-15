@@ -533,8 +533,12 @@ again: {
 	memcpy(c->carry, buf + off, c->carry_len);
 
 	/* Pull more if the peer pipelined beyond our buffer. */
-	if (len == bufsize - 1)
+	if (len == bufsize - 1) {
+		memcpy(buf, c->carry, c->carry_len);
+		len = c->carry_len;
+		off = 0;
 		goto again;
+	}
 	return 0;
 }
 

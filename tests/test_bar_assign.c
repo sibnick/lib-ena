@@ -142,6 +142,8 @@ static uint32_t fab_read(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
 		return (f->bar_st[slot] & f->bar_mask[slot]) |
 		       f->bar_fixed[slot];
 	}
+	if (reg >= 0x40u)
+		return 0;
 	return f->regs[reg / 4u];
 }
 
@@ -166,6 +168,8 @@ static void fab_write(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
 		f->bar_st[(int)((reg - 0x10u) / 4u)] = val;
 		return;
 	}
+	if (reg >= 0x40u)
+		return;
 	f->regs[reg / 4u] = val;
 }
 
@@ -189,8 +193,10 @@ static void fab_write8(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
 	if (!f)
 		return;
 	g_fab.writes++;
-	if (reg >= 0x10 && reg < 0x24 && f->hdr_type == 0)
+	if (reg >= 0x10 && reg < 0x28 && f->hdr_type == 0)
 		return; /* BAR bytes are not modelled. */
+	if (reg >= 0x40u)
+		return;
 	d = f->regs[(reg & ~3u) / 4u];
 	mask = 0xFFu << ((reg & 3u) * 8u);
 	f->regs[(reg & ~3u) / 4u] =
