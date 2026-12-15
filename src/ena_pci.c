@@ -239,7 +239,7 @@ void ena_pci_remove_dev(struct pci_device *pdev)
 	ena_info("pci: device removed");
 }
 
-static static int ena_pci_is_bound(uint8_t bus, uint8_t dev, uint8_t func)
+static int ena_pci_is_bound(uint8_t bus, uint8_t dev, uint8_t func)
 {
 	int i;
 
