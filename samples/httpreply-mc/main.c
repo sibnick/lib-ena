@@ -151,14 +151,6 @@ static void mc_prof_node_drained(struct tfb_resp *r);
  * Tie the count to the fd table size. [Ticket 68b37524bb]
  */
 #define MAX_TRACKED_FDS CONFIG_LIBPOSIX_FDTAB_MAXFDS
-/*
- * Bitmap of fds with output queued or partially sent. The retry
- * scan walks words, not fds, so the per-iteration cost stays flat
- * when the fd table grows. [Ticket 68b37524bb]
- */
-#define MC_PENDING_WORDS ((MAX_TRACKED_FDS + 31) / 32)
-/* Level-1 summary words for the queued-output bitmap. */
-#define MC_SUMMARY_WORDS ((MC_PENDING_WORDS + 31) / 32)
 
 #define MC_STATS_INTERVAL 20000UL
 
@@ -208,6 +200,8 @@ struct mc_conn {
 	char carry[MC_CONN_CARRY];
 	uint16_t carry_len;
 	uint8_t close_after; /* close once the queue drains */
+	uint8_t epout;	     /* EPOLLOUT registered, probe build [Ticket
+			      * d1d7572392] */
 	struct tfb_respq q;
 };
 
@@ -218,8 +212,6 @@ struct worker_ctx {
 	int conn_count;
 	char *recv_buf;
 	uint32_t *resp_pending;
-	uint32_t *out_pending; /* bitmap: fd has queued or partial output */
-	uint32_t out_summary[MC_SUMMARY_WORDS]; /* words with set bits */
 	struct mc_conn *conns;
 	struct tfb_resp_pool pool;
 	struct tfb_resp *pool_slots;
@@ -236,7 +228,6 @@ struct worker_ctx {
 		uint64_t t_drive;
 		uint64_t t_epoll;
 		uint64_t t_events;
-		uint64_t t_retry;
 		uint64_t t_workflag;
 		uint64_t t_sleepacct;
 		uint64_t last_iter_end;
@@ -256,6 +247,9 @@ struct worker_ctx {
 		uint64_t life_max_us;
 		uint64_t life_drop;
 		uint64_t life_hist[9];
+		uint64_t epout_mod; /* probe: MOD calls [Ticket
+				     * d1d7572392] */
+		uint64_t epout_evt; /* probe: EPOLLOUT wakeups */
 	} prof;
 #endif
 };
@@ -264,38 +258,36 @@ static struct worker_ctx mc_workers[MC_MAX_WORKERS];
 static int mc_nworkers;
 
 /*
- * Output-pending bitmap helpers. A bit means the fd has legacy
- * response bytes or queued composed responses the send path still
- * owes. The worker loop scans words of this bitmap to find retry
- * candidates. A stale bit only costs one extra no-op check; the
- * send path clears it then. [Ticket 68b37524bb]
+ * Event-driven output retry. An fd that owes bytes is registered
+ * for EPOLLOUT here; the worker loop runs mc_retry_fd when the
+ * readiness fires, and the registration clears once the socket
+ * drains. The toggle is idempotent: only state changes cost an
+ * epoll_ctl. The old design scanned an fd-indexed bitmap every
+ * loop iteration instead; at low concurrency that scan was pure
+ * overhead on an empty set, and maintaining the set was the
+ * high-concurrency cost the summary knob traded against. Readiness
+ * already knows when a socket drains, so the bitmap is gone.
+ * [Ticket d1d7572392]
  */
-static inline void mc_out_bit_set(struct worker_ctx *w, int fd)
+static int mc_epout_set(struct worker_ctx *w, int fd, bool want)
 {
-	uint32_t *wp = &w->out_pending[fd >> 5];
+	struct mc_conn *c;
+	struct epoll_event ev;
 
-	if (*wp == 0)
-		w->out_summary[fd >> 10] |= (uint32_t)1 << ((fd >> 5) & 31);
-	*wp |= (uint32_t)1 << (fd & 31);
-}
-
-static inline void mc_out_bit_clear(struct worker_ctx *w, int fd)
-{
-	uint32_t *wp = &w->out_pending[fd >> 5];
-
-	*wp &= ~((uint32_t)1 << (fd & 31));
-	if (*wp == 0)
-		w->out_summary[fd >> 10] &= ~((uint32_t)1 << ((fd >> 5) & 31));
-}
-
-static inline void mc_out_update(struct worker_ctx *w, int fd)
-{
 	if (fd < 0 || fd >= MAX_TRACKED_FDS)
-		return;
-	if (w->resp_pending[fd] > 0 || w->conns[fd].q.head != NULL)
-		mc_out_bit_set(w, fd);
-	else
-		mc_out_bit_clear(w, fd);
+		return 0;
+	c = &w->conns[fd];
+	if (c->epout == (want ? 1 : 0))
+		return 0;
+	ev.events = EPOLLIN | EPOLLRDHUP | (want ? EPOLLOUT : 0);
+	ev.data.fd = fd;
+	if (epoll_ctl(w->epoll_fd, EPOLL_CTL_MOD, fd, &ev) < 0)
+		return -1;
+	c->epout = want ? 1 : 0;
+#if MC_LOOP_PROF
+	w->prof.epout_mod++;
+#endif
+	return 0;
 }
 
 #if defined(CONFIG_LIBUKBOOT_PERCORE_HEAP) && CONFIG_LIBUKBOOT_PERCORE_HEAP
@@ -1058,8 +1050,8 @@ static void drive_core_stack(int core_id)
 			prof_win_iters[core_id] = pw->prof.iters;
 			prof_win_iters_ns[core_id] =
 			    pw->prof.t_drive + pw->prof.t_epoll +
-			    pw->prof.t_events + pw->prof.t_retry +
-			    pw->prof.t_workflag + pw->prof.t_sleepacct;
+			    pw->prof.t_events + pw->prof.t_workflag +
+			    pw->prof.t_sleepacct;
 			prof_gap[core_id][0] = pw->prof.gap_le10;
 			prof_gap[core_id][1] = pw->prof.gap_le50;
 			prof_gap[core_id][2] = pw->prof.gap_le200;
@@ -1201,8 +1193,8 @@ static void drive_core_stack(int core_id)
  */
 #if MC_LOOP_PROF
 		printf("httpreply-mc: core %d loopprof iters=%lu "
-		       "drive=%u%% epoll=%u%% events=%u%% retry=%u%% "
-		       "work=%u%% sleep=%u%% gaps <=10/50/200/>200us "
+		       "drive=%u%% epoll=%u%% events=%u%% work=%u%% "
+		       "sleep=%u%% gaps <=10/50/200/>200us "
 		       "%lu/%lu/%lu/%lu\n",
 		       core_id, (unsigned long)prof_win_iters[core_id],
 		       prof_pct(mc_workers[core_id].prof.t_drive,
@@ -1210,8 +1202,6 @@ static void drive_core_stack(int core_id)
 		       prof_pct(mc_workers[core_id].prof.t_epoll,
 				prof_win_iters_ns[core_id]),
 		       prof_pct(mc_workers[core_id].prof.t_events,
-				prof_win_iters_ns[core_id]),
-		       prof_pct(mc_workers[core_id].prof.t_retry,
 				prof_win_iters_ns[core_id]),
 		       prof_pct(mc_workers[core_id].prof.t_workflag,
 				prof_win_iters_ns[core_id]),
@@ -1230,13 +1220,16 @@ static void drive_core_stack(int core_id)
 		 */
 		printf(
 		    "httpreply-mc: core %d resplife n=%lu drop=%lu "
-		    "loopT=%luus avg=%luus max=%luus "
+		    "mod=%lu outev=%lu "
+		    "loopT=%luns avg=%luus max=%luus "
 		    "buckets <=1/5/20/50/100/500/1000/5000/>5000us "
 		    "%lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu\n",
 		    core_id, (unsigned long)mc_workers[core_id].prof.life_n,
 		    (unsigned long)mc_workers[core_id].prof.life_drop,
+		    (unsigned long)mc_workers[core_id].prof.epout_mod,
+		    (unsigned long)mc_workers[core_id].prof.epout_evt,
 		    (unsigned long)(prof_win_iters[core_id]
-					? 2000000 / prof_win_iters[core_id]
+					? 2000000000UL / prof_win_iters[core_id]
 					: 0),
 		    (unsigned long)(mc_workers[core_id].prof.life_n
 					? mc_workers[core_id].prof.life_sum_us /
@@ -1259,7 +1252,6 @@ static void drive_core_stack(int core_id)
 			mc_workers[core_id].prof.t_drive = 0;
 			mc_workers[core_id].prof.t_epoll = 0;
 			mc_workers[core_id].prof.t_events = 0;
-			mc_workers[core_id].prof.t_retry = 0;
 			mc_workers[core_id].prof.t_workflag = 0;
 			mc_workers[core_id].prof.t_sleepacct = 0;
 			mc_workers[core_id].prof.gap_le10 = 0;
@@ -1272,6 +1264,8 @@ static void drive_core_stack(int core_id)
 			mc_workers[core_id].prof.life_sum_us = 0;
 			mc_workers[core_id].prof.life_max_us = 0;
 			mc_workers[core_id].prof.life_drop = 0;
+			mc_workers[core_id].prof.epout_mod = 0;
+			mc_workers[core_id].prof.epout_evt = 0;
 			for (ci = 0; ci < 9; ci++)
 				mc_workers[core_id].prof.life_hist[ci] = 0;
 		}
@@ -1586,14 +1580,8 @@ static int send_pending_response(struct worker_ctx *w, int fd,
 	}
 
 	w->resp_pending[fd] = pending;
-	mc_out_update(w, fd);
-
-	/*
-	 * Do not toggle EPOLLOUT here. Under load the epoll poll-chain
-	 * update re-enters itself and trips the pollq _tag assert on
-	 * UK 0.21. The worker loop retries pending responses every
-	 * iteration instead.
-	 */
+	if (mc_epout_set(w, fd, pending > 0) < 0)
+		return -1;
 	(void)base_events;
 	return pending > 0 ? 1 : 0;
 }
@@ -1637,7 +1625,10 @@ static int send_conn_responses(struct worker_ctx *w, int fd)
 	int rc;
 
 	rc = tfb_respq_send(&c->q, &w->pool, fd, mc_drive_stack, w);
-	mc_out_update(w, fd);
+	if (rc >= 0 &&
+	    mc_epout_set(w, fd, c->q.head != NULL || w->resp_pending[fd] > 0) <
+		0)
+		return -1;
 	return rc;
 }
 
@@ -1731,6 +1722,7 @@ static void mc_conn_reset(struct worker_ctx *w, int fd)
 	tfb_respq_reset(&c->q, &w->pool);
 	c->carry_len = 0;
 	c->close_after = 0;
+	c->epout = 0;
 }
 
 /*
@@ -1752,7 +1744,6 @@ static void drop_connection(struct worker_ctx *w, int fd)
 
 	if (fd >= 0 && fd < MAX_TRACKED_FDS) {
 		w->resp_pending[fd] = 0;
-		mc_out_bit_clear(w, fd);
 		mc_conn_reset(w, fd);
 	}
 
@@ -1882,9 +1873,10 @@ static int mc_core_has_pcb(void)
 }
 
 /*
- * Retry the queued output owed on one fd. Split out of the worker
- * loop scan so both scan variants share it. Return true when the
- * retry did socket work. [Ticket 42c8bd1c99]
+ * Retry the queued output owed on one fd. The worker loop calls
+ * this when a registered EPOLLOUT readiness fires on an fd that
+ * owes bytes; nothing else drives retries. Return true when the
+ * retry did socket work. [Ticket d1d7572392]
  */
 static bool mc_retry_fd(struct worker_ctx *w, int fd2)
 {
@@ -1921,9 +1913,6 @@ static bool mc_retry_fd(struct worker_ctx *w, int fd2)
 				drop_connection(w, fd2);
 			return true;
 		}
-	} else {
-		/* Stale bit: nothing is owed on this fd. */
-		mc_out_bit_clear(w, fd2);
 	}
 	return false;
 }
@@ -2045,7 +2034,6 @@ static __noreturn void run_to_completion_worker(int core_id)
 		}
 
 		for (i = 0; i < n; i++) {
-			uint32_t base_events = EPOLLIN | EPOLLRDHUP;
 			int fd = events[i].data.fd;
 
 			if (fd == server_fd) {
@@ -2086,17 +2074,20 @@ static __noreturn void run_to_completion_worker(int core_id)
 			if (fd < MAX_TRACKED_FDS &&
 			    (w->resp_pending[fd] > 0 ||
 			     w->conns[fd].q.head != NULL)) {
-				int rc;
-
+				/*
+				 * This fd owes output. Only EPOLLOUT
+				 * runs the retry; reads stay guarded
+				 * until the owed bytes leave. The
+				 * send path registered EPOLLOUT when
+				 * the socket went full. [Ticket
+				 * d1d7572392]
+				 */
 				if (!(events[i].events & EPOLLOUT))
 					continue;
-				if (w->resp_pending[fd] > 0)
-					rc = send_pending_response(w, fd,
-								   base_events);
-				else
-					rc = send_conn_responses(w, fd);
-				if (rc < 0)
-					drop_connection(w, fd);
+#if MC_LOOP_PROF
+				w->prof.epout_evt++;
+#endif
+				mc_retry_fd(w, fd);
 				continue;
 			}
 
@@ -2120,67 +2111,14 @@ static __noreturn void run_to_completion_worker(int core_id)
 		 * The policy (idlebackoff.h) decides whether to sleep
 		 * and for how long. [Ticket 597c1b9731]
 		 */
-		work = (n > 0);
-
 		/*
-		 * Retry any response that a previous send() left
-		 * partial. The EPOLLOUT path is avoided (see
-		 * send_pending_response), so drive retries from the
-		 * loop directly. The bitmap lists the candidate fds,
-		 * so the scan cost tracks the queued output, not the
-		 * fd table size. [Ticket 68b37524bb]
+		 * Output retries are event-driven: the send path
+		 * registered EPOLLOUT for fds that owe bytes, and
+		 * the event phase above runs mc_retry_fd when the
+		 * socket drains. No per-iteration scan. [Ticket
+		 * d1d7572392]
 		 */
-		{
-#if CONFIG_APPHTTPREPLYMC_RETRY_SUMMARY
-			/*
-			 * Two-level scan. With the summary an empty
-			 * queue costs MC_SUMMARY_WORDS loads, not the
-			 * whole fd bitmap. [Ticket 42c8bd1c99]
-			 */
-			uint32_t si;
-
-			for (si = 0; si < MC_SUMMARY_WORDS; si++) {
-				uint32_t s = w->out_summary[si];
-
-				while (s) {
-					uint32_t wi =
-					    si * 32 + __builtin_ctz(s);
-					uint32_t bits = w->out_pending[wi];
-
-					s &= s - 1;
-					while (bits) {
-						int fd2 = (int)wi * 32 +
-							  __builtin_ctz(bits);
-
-						bits &= bits - 1;
-						work |= mc_retry_fd(w, fd2);
-					}
-				}
-			}
-#else
-			uint32_t wi;
-
-			for (wi = 0; wi < MC_PENDING_WORDS; wi++) {
-				uint32_t bits = w->out_pending[wi];
-
-				while (bits) {
-					int fd2 =
-					    (int)wi * 32 + __builtin_ctz(bits);
-
-					bits &= bits - 1;
-					work |= mc_retry_fd(w, fd2);
-				}
-			}
-#endif
-		}
-#if MC_LOOP_PROF
-		{
-			uint64_t t = ukplat_monotonic_clock();
-
-			w->prof.t_retry += t - tp;
-			tp = t;
-		}
-#endif
+		work = (n > 0);
 
 		/*
 		 * Keep the active (busy) backoff regime while this
@@ -2626,12 +2564,10 @@ int main(int argc, char **argv)
 		mc_workers[i].recv_buf = malloc(MC_RECVBUF_SIZE);
 		mc_workers[i].resp_pending =
 		    calloc(MAX_TRACKED_FDS, sizeof(uint32_t));
-		mc_workers[i].out_pending =
-		    calloc(MC_PENDING_WORDS, sizeof(uint32_t));
 		mc_workers[i].conns =
 		    calloc(MAX_TRACKED_FDS, sizeof(struct mc_conn));
 		if (!mc_workers[i].recv_buf || !mc_workers[i].resp_pending ||
-		    !mc_workers[i].out_pending || !mc_workers[i].conns) {
+		    !mc_workers[i].conns) {
 			printf("httpreply-mc: [ERR] worker %d table alloc "
 			       "failed\n",
 			       i);
