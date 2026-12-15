@@ -101,6 +101,20 @@ const char *ena_offload_caps_snapshot(void);
 #include "lwip_percore.h"
 #include "idlebackoff.h"
 #include "tfb_http.h"
+/*
+ * Response-lifetime lens on top of the loop profiler: the queue
+ * header timestamps each node at push and calls back when the last
+ * byte goes out. Same build gate as the phase split. The clock
+ * header must precede the queue header, whose push reads it.
+ * [Ticket d1d7572392]
+ */
+#if CONFIG_APPHTTPREPLYMC_CONSOLE_STATS
+#include <uk/plat/time.h>
+#define TFB_RESPQ_PROF 1
+struct tfb_resp;
+static void mc_prof_node_drained(struct tfb_resp *r);
+#define TFB_RESPQ_NODE_DRAINED(r) mc_prof_node_drained(r)
+#endif
 #include "tfb_respq.h"
 
 #if CONFIG_APPHTTPREPLYMC_NETLOG
@@ -230,6 +244,18 @@ struct worker_ctx {
 		uint64_t gap_le50;
 		uint64_t gap_le200;
 		uint64_t gap_gt200;
+		/*
+		 * Response lifetime from composed to last byte
+		 * sent, microseconds: counts plus a nine-bucket
+		 * histogram. Responses dropped undrained are
+		 * counted apart, so the histogram holds sent
+		 * responses only. [Ticket d1d7572392]
+		 */
+		uint64_t life_n;
+		uint64_t life_sum_us;
+		uint64_t life_max_us;
+		uint64_t life_drop;
+		uint64_t life_hist[9];
 	} prof;
 #endif
 };
@@ -968,6 +994,45 @@ static unsigned int prof_pct(uint64_t part, uint64_t total)
 	return total ? (unsigned int)((part * 100 + total / 2) / total) : 0;
 }
 
+#if MC_LOOP_PROF
+/*
+ * Bucket for the response-lifetime histogram, microseconds.
+ * Edges 1/5/20/50/100/500/1000/5000, then an open top bucket.
+ * [Ticket d1d7572392]
+ */
+static int mc_prof_life_bucket(uint64_t us)
+{
+	static const uint64_t edges[8] = {1, 5, 20, 50, 100, 500, 1000, 5000};
+	int i;
+
+	for (i = 0; i < 8; i++)
+		if (us <= edges[i])
+			return i;
+	return 8;
+}
+
+/*
+ * Drain hook from tfb_respq.h: record the lifetime of one fully
+ * sent response. The hook runs on the worker core that owns the
+ * pool, so the histogram needs no lock. A lifetime far above the
+ * loop period marks an app-side stall; see the heartbeat line.
+ * [Ticket d1d7572392]
+ */
+static void mc_prof_node_drained(struct tfb_resp *r)
+{
+	unsigned long cpu = uk_pcpuvar_current_get(uk_pcpuvar_cpu_idx);
+	struct worker_ctx *w = &mc_workers[cpu];
+	uint64_t us = (uint64_t)ukarch_time_nsec_to_usec(
+	    ukplat_monotonic_clock() - r->t_prof);
+
+	w->prof.life_n++;
+	w->prof.life_sum_us += us;
+	if (us > w->prof.life_max_us)
+		w->prof.life_max_us = us;
+	w->prof.life_hist[mc_prof_life_bucket(us)]++;
+}
+#endif /* MC_LOOP_PROF */
+
 /*
  * Drive the local core network stack: receive packets from dedicated
  * RX queue and process local stack timers.
@@ -1156,6 +1221,37 @@ static void drive_core_stack(int core_id)
 		       (unsigned long)prof_gap[core_id][1],
 		       (unsigned long)prof_gap[core_id][2],
 		       (unsigned long)prof_gap[core_id][3]);
+		/*
+		 * Response-lifetime lens. loopT is the nominal
+		 * mean loop period for a 2 s window. Lifetime
+		 * percent mass far right of loopT marks an
+		 * app-side stall: the response waited on our
+		 * side, not on the wire. [Ticket d1d7572392]
+		 */
+		printf(
+		    "httpreply-mc: core %d resplife n=%lu drop=%lu "
+		    "loopT=%luus avg=%luus max=%luus "
+		    "buckets <=1/5/20/50/100/500/1000/5000/>5000us "
+		    "%lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu/%lu\n",
+		    core_id, (unsigned long)mc_workers[core_id].prof.life_n,
+		    (unsigned long)mc_workers[core_id].prof.life_drop,
+		    (unsigned long)(prof_win_iters[core_id]
+					? 2000000 / prof_win_iters[core_id]
+					: 0),
+		    (unsigned long)(mc_workers[core_id].prof.life_n
+					? mc_workers[core_id].prof.life_sum_us /
+					      mc_workers[core_id].prof.life_n
+					: 0),
+		    (unsigned long)mc_workers[core_id].prof.life_max_us,
+		    (unsigned long)mc_workers[core_id].prof.life_hist[0],
+		    (unsigned long)mc_workers[core_id].prof.life_hist[1],
+		    (unsigned long)mc_workers[core_id].prof.life_hist[2],
+		    (unsigned long)mc_workers[core_id].prof.life_hist[3],
+		    (unsigned long)mc_workers[core_id].prof.life_hist[4],
+		    (unsigned long)mc_workers[core_id].prof.life_hist[5],
+		    (unsigned long)mc_workers[core_id].prof.life_hist[6],
+		    (unsigned long)mc_workers[core_id].prof.life_hist[7],
+		    (unsigned long)mc_workers[core_id].prof.life_hist[8]);
 		{
 			int ci;
 
@@ -1172,6 +1268,12 @@ static void drive_core_stack(int core_id)
 			mc_workers[core_id].prof.gap_gt200 = 0;
 			for (ci = 0; ci < 4; ci++)
 				prof_gap[core_id][ci] = 0;
+			mc_workers[core_id].prof.life_n = 0;
+			mc_workers[core_id].prof.life_sum_us = 0;
+			mc_workers[core_id].prof.life_max_us = 0;
+			mc_workers[core_id].prof.life_drop = 0;
+			for (ci = 0; ci < 9; ci++)
+				mc_workers[core_id].prof.life_hist[ci] = 0;
 		}
 #endif
 #endif
@@ -1619,6 +1721,13 @@ static void mc_conn_reset(struct worker_ctx *w, int fd)
 {
 	struct mc_conn *c = &w->conns[fd];
 
+#if CONFIG_APPHTTPREPLYMC_CONSOLE_STATS
+	/*
+	 * Count responses dropped before draining apart from the
+	 * lifetime histogram. [Ticket d1d7572392]
+	 */
+	w->prof.life_drop += c->q.count;
+#endif
 	tfb_respq_reset(&c->q, &w->pool);
 	c->carry_len = 0;
 	c->close_after = 0;

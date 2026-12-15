@@ -46,9 +46,30 @@
  * growing the heap. [Ticket 68b37524bb] */
 #define TFB_RESPQ_SLOTS 8192
 
+/*
+ * Optional response-lifetime profiling. [Ticket d1d7572392]
+ * A caller that defines TFB_RESPQ_PROF before including this header
+ * gets a push timestamp on every node and a drain callback when the
+ * last byte goes out. TFB_RESPQ_NOW must then name a monotonic
+ * clock; TFB_RESPQ_NODE_DRAINED may override the default no-op.
+ * Callers without the macro, host tests included, compile the same
+ * queue as before.
+ */
+#ifdef TFB_RESPQ_PROF
+#ifndef TFB_RESPQ_NOW
+#define TFB_RESPQ_NOW() ukplat_monotonic_clock()
+#endif
+#ifndef TFB_RESPQ_NODE_DRAINED
+#define TFB_RESPQ_NODE_DRAINED(r) ((void)(r))
+#endif
+#endif
+
 /* One queued response. The caller composes the bytes with the
  * helpers in tfb_http.h; push copies them into data. */
 struct tfb_resp {
+#ifdef TFB_RESPQ_PROF
+	uint64_t t_prof; /* push time, set on push, read on drain */
+#endif
 	struct tfb_resp *next;
 	uint32_t len;
 	uint32_t off;
@@ -130,6 +151,9 @@ static inline int tfb_respq_push(struct tfb_respq *q, struct tfb_resp_pool *p,
 	r->len = (uint32_t)len;
 	r->off = 0;
 	memcpy(r->data, data, (size_t)len);
+#ifdef TFB_RESPQ_PROF
+	r->t_prof = TFB_RESPQ_NOW();
+#endif
 	if (q->tail)
 		q->tail->next = r;
 	else
@@ -185,6 +209,9 @@ static inline int tfb_respq_send(struct tfb_respq *q, struct tfb_resp_pool *p,
 		if (!q->head)
 			q->tail = NULL;
 		q->count--;
+#ifdef TFB_RESPQ_PROF
+		TFB_RESPQ_NODE_DRAINED(r);
+#endif
 		tfb_pool_put(p, r);
 	}
 	return 0;
