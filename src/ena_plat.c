@@ -197,11 +197,14 @@ void *ena_plat_map_mmio(uint64_t phys_addr, uint64_t size, const char *name)
 	__paddr_t paddr_aligned = UK_PAGING_PAGE_ALIGN_DOWN(phys_addr);
 	__sz offset = phys_addr - paddr_aligned;
 	__sz len = UK_PAGING_PAGE_ALIGN_UP(size + offset);
+	unsigned long attr = UK_PAGING_PAGE_ATTR_PROT_RW;
 	int ret;
 
-	ret = uk_vma_map_dma(uk_vas_get_active(), &vaddr, len,
-			     UK_PAGING_PAGE_ATTR_PROT_RW, UK_VMA_MAP_POPULATE,
-			     name, paddr_aligned);
+#ifdef UK_PAGING_PAGE_ATTR_TYPE_DEVICE
+	attr |= UK_PAGING_PAGE_ATTR_TYPE_DEVICE;
+#endif
+	ret = uk_vma_map_dma(uk_vas_get_active(), &vaddr, len, attr,
+			     UK_VMA_MAP_POPULATE, name, paddr_aligned);
 	if (ret) {
 		ena_err("map: failed to map %s: paddr=0x%lx len=0x%lx (%d)",
 			name, (unsigned long)paddr_aligned, (unsigned long)len,
@@ -215,8 +218,12 @@ void *ena_plat_map_mmio(uint64_t phys_addr, uint64_t size, const char *name)
 	__sz len = UK_PAGING_PAGE_ALIGN_UP(size + offset);
 	__vaddr_t vaddr = paddr_aligned;
 	struct uk_pagetable *pt = uk_paging_pt_get_active();
+	unsigned long attr = UK_PAGING_PAGE_ATTR_PROT_RW;
 	int ret;
 
+#ifdef UK_PAGING_PAGE_ATTR_TYPE_DEVICE
+	attr |= UK_PAGING_PAGE_ATTR_TYPE_DEVICE;
+#endif
 	/* Accept PTEs the boot already put down and rewrite them with
 	 * our attributes. The EFI stub maps the reserved MMIO ranges
 	 * of the memory map before the kernel runs, so a plain map
@@ -224,9 +231,9 @@ void *ena_plat_map_mmio(uint64_t phys_addr, uint64_t size, const char *name)
 	 * read-only one - and never maps the tail of the range past
 	 * a previous request. Config writes through the ECAM window
 	 * then fault. [Ticket e6cded59ef] */
-	ret = uk_paging_page_mapx(
-	    pt, vaddr, paddr_aligned, len >> UK_PAGING_PAGE_SHIFT,
-	    UK_PAGING_PAGE_ATTR_PROT_RW, 0, &s_map_mmio_mapx);
+	ret = uk_paging_page_mapx(pt, vaddr, paddr_aligned,
+				  len >> UK_PAGING_PAGE_SHIFT, attr, 0,
+				  &s_map_mmio_mapx);
 	if (ret) {
 		ena_err("map: failed to map %s: paddr=0x%lx len=0x%lx (%d)",
 			name, (unsigned long)paddr_aligned, (unsigned long)len,
@@ -380,14 +387,36 @@ struct ena_msix_loc {
 	uint32_t count;
 	void *table;
 	void *pba;
-	void *map; /* Mapping that covers table and pba */
+	void *map;     /* Mapping for table (and PBA when BIR matches) */
+	void *pba_map; /* Separate PBA mapping when PBA BIR != Table BIR */
 };
+
+/* Decode a 32-bit or 64-bit PCI memory BAR base address for BIR 0..5. */
+static uint64_t msix_read_bar(const struct pci_address *addr, uint32_t bir)
+{
+	uint32_t bar_reg;
+	uint32_t raw;
+	uint32_t bar_lo;
+
+	if (bir > 5u)
+		return 0;
+	bar_reg = 0x10u + 4u * bir;
+	raw = plat_pci_cfg_read(addr, bar_reg);
+	if (raw & 0x01u)
+		return 0; /* I/O BAR */
+	bar_lo = raw & ~0x0Fu;
+	if ((raw & 0x06u) == 0x04u) {
+		if (bir > 4u)
+			return 0;
+		return (uint64_t)bar_lo |
+		       ((uint64_t)plat_pci_cfg_read(addr, bar_reg + 4u) << 32);
+	}
+	return bar_lo;
+}
 
 static int msix_find(const struct pci_address *addr, struct ena_msix_loc *loc)
 {
 	uint32_t cap;
-	uint32_t bar_reg;
-	uint32_t bar_lo;
 	uint64_t bar_base;
 
 	memset(loc, 0, sizeof(*loc));
@@ -422,55 +451,72 @@ static int msix_find(const struct pci_address *addr, struct ena_msix_loc *loc)
 				 (unsigned)(pba_off & 0x7u),
 				 (unsigned)(pba_off & ~0x7u));
 
-			/* BIR is bits 2:0; the table offset is bits 31:3. */
+			/* BIR is bits 2:0; the offset is bits 31:3.
+			 * Handle both shared-BAR and split-BAR Table/PBA.
+			 * [Ticket b4e6ec692a] */
 			bar = table_off & 0x7u;
-			bar_reg = 0x10 + 4 * bar;
-			bar_lo = plat_pci_cfg_read(addr, bar_reg) & ~0x0Fu;
-			if ((plat_pci_cfg_read(addr, bar_reg) & 0x06u) ==
-			    0x04u) {
-				/* 64-bit memory BAR: the high part is the next
-				 * dword. */
-				bar_base = (uint64_t)bar_lo |
-					   ((uint64_t)plat_pci_cfg_read(
-						addr, bar_reg + 4)
-					    << 32);
-			} else {
-				bar_base = bar_lo;
-			}
-
+			bar_base = msix_read_bar(addr, bar);
 			if (bar_base == 0)
 				return -ENODEV;
 
 			/*
-			 * The table and the PBA are device MMIO inside one
-			 * BAR. Map the range that covers both before
-			 * touching them. A one-to-one map of the PCI window
-			 * is not guaranteed: an EFI stub build keeps only
-			 * boot-info regions and explicit maps in the page
-			 * tables, so an unmapped BAR faults on first
-			 * access. [Ticket 757eb23525]
+			 * Map the MSI-X table and PBA before touching them.
+			 * A one-to-one map of the PCI window is not
+			 * guaranteed on EFI stub builds. [Ticket 757eb23525]
 			 */
 			{
+				uint32_t pba_bir = pba_off & 0x7u;
 				uint64_t taddr = bar_base + (table_off & ~0x7u);
-				uint64_t pbaddr = bar_base + (pba_off & ~0x7u);
-				/* The PBA holds one bit per vector. */
+				uint64_t tbytes = (uint64_t)loc->count * 16u;
+				/* PCIe PBA entries are 64-bit QWORDs. */
 				uint64_t pba_bytes =
-				    (((uint64_t)loc->count + 31u) / 32u) * 4u;
-				uint64_t lo = taddr < pbaddr ? taddr : pbaddr;
-				uint64_t thi =
-				    taddr + (uint64_t)loc->count * 16u;
-				uint64_t phi = pbaddr + pba_bytes;
-				uint64_t hi = thi > phi ? thi : phi;
-				void *m;
+				    (((uint64_t)loc->count + 63u) / 64u) * 8u;
 
-				m = ena_plat_map_mmio(lo, hi - lo,
-						      "ena_msix_bar");
-				if (!m)
-					return -ENOMEM;
+				if (pba_bir == bar) {
+					uint64_t pbaddr =
+					    bar_base + (pba_off & ~0x7u);
+					uint64_t lo =
+					    taddr < pbaddr ? taddr : pbaddr;
+					uint64_t thi = taddr + tbytes;
+					uint64_t phi = pbaddr + pba_bytes;
+					uint64_t hi = thi > phi ? thi : phi;
+					void *m;
 
-				loc->map = m;
-				loc->table = (char *)m + (taddr - lo);
-				loc->pba = (char *)m + (pbaddr - lo);
+					m = ena_plat_map_mmio(lo, hi - lo,
+							      "ena_msix_bar");
+					if (!m)
+						return -ENOMEM;
+
+					loc->map = m;
+					loc->pba_map = NULL;
+					loc->table = (char *)m + (taddr - lo);
+					loc->pba = (char *)m + (pbaddr - lo);
+				} else {
+					uint64_t pba_bar_base =
+					    msix_read_bar(addr, pba_bir);
+					uint64_t pbaddr;
+					void *tm;
+					void *pm;
+
+					if (pba_bar_base == 0)
+						return -ENODEV;
+					pbaddr =
+					    pba_bar_base + (pba_off & ~0x7u);
+					tm = ena_plat_map_mmio(taddr, tbytes,
+							       "ena_msix_tbl");
+					if (!tm)
+						return -ENOMEM;
+					pm = ena_plat_map_mmio(
+					    pbaddr, pba_bytes, "ena_msix_pba");
+					if (!pm) {
+						ena_plat_unmap_mmio(tm);
+						return -ENOMEM;
+					}
+					loc->map = tm;
+					loc->pba_map = pm;
+					loc->table = tm;
+					loc->pba = pm;
+				}
 			}
 			return 0;
 		}
@@ -667,7 +713,9 @@ void ena_plat_msix_disarm(void)
 	s_msix.armed = 0;
 	s_msix.nvec = 0;
 	ena_plat_unmap_mmio(s_msix.loc.map);
-	s_msix.loc.map = NULL;
+	if (s_msix.loc.pba_map)
+		ena_plat_unmap_mmio(s_msix.loc.pba_map);
+	memset(&s_msix.loc, 0, sizeof(s_msix.loc));
 	ena_info("msix: disarmed");
 }
 

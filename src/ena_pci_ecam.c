@@ -124,7 +124,7 @@ static int ena_acpi_parse_mcfg_all(uint64_t tab_paddr,
 
 	for (off = 44u, seen = 0; seen < n; off += 16u, seen++) {
 		memcpy(&entry, base + off, sizeof(entry));
-		if (entry.end_bus < entry.start_bus)
+		if (entry.base_address == 0 || entry.end_bus < entry.start_bus)
 			continue;
 		if (outs) {
 			if (copied >= max)
@@ -166,7 +166,7 @@ static int ena_acpi_parse_mcfg(uint64_t tab_paddr,
 
 	for (off = 44u, seen = 0; seen < n; off += 16u, seen++) {
 		memcpy(&entry, base + off, sizeof(entry));
-		if (entry.end_bus < entry.start_bus)
+		if (entry.base_address == 0 || entry.end_bus < entry.start_bus)
 			continue;
 		if (entry.segment == 0) {
 			out->base = entry.base_address;
@@ -209,7 +209,9 @@ static int ena_acpi_locate_mcfg(const struct ena_acpi_rsdp *rsdp,
 
 	is_xsdt = (rsdp->revision >= 2);
 	if (is_xsdt) {
-		if (ena_acpi_checksum(rsdp, sizeof(*rsdp)) != 0)
+		if (rsdp->tab_len < sizeof(*rsdp) || rsdp->tab_len > 4096u)
+			return -EINVAL;
+		if (ena_acpi_checksum(rsdp, (size_t)rsdp->tab_len) != 0)
 			return -EINVAL;
 		root_paddr = rsdp->xsdt_paddr;
 	} else {
@@ -283,8 +285,8 @@ int ena_acpi_find_mcfg_all(const struct ena_acpi_rsdp *rsdp,
 uint64_t ena_pci_ecam_reg_offset(uint8_t bus, uint8_t dev, uint8_t func,
 				 uint32_t reg)
 {
-	return ((uint64_t)bus << 20) | ((uint64_t)dev << 15) |
-	       ((uint64_t)func << 12) | (uint64_t)reg;
+	return ((uint64_t)bus << 20) | ((uint64_t)(dev & 0x1Fu) << 15) |
+	       ((uint64_t)(func & 0x7u) << 12) | (uint64_t)(reg & 0xFFFu);
 }
 
 uint8_t ena_pci_ecam_read8(const volatile void *win, uint8_t bus, uint8_t dev,
@@ -355,19 +357,22 @@ static int ena_pci_ecam_walk(const volatile void *win, uint8_t start_bus,
 			     int max_hits, int match_only)
 {
 	int found = 0;
-	uint8_t bus, dev, func, nfunc;
+	unsigned int bus_u;
+	uint8_t dev, func, nfunc;
 
 	if (!win)
 		return 0;
 
-	for (bus = start_bus; bus <= end_bus; bus++) {
+	for (bus_u = start_bus; bus_u <= (unsigned int)end_bus; bus_u++) {
+		uint8_t bus = (uint8_t)bus_u;
 		uint8_t rel = (uint8_t)(bus - start_bus);
 
 		for (dev = 0; dev < 32; dev++) {
 			uint32_t vd =
 			    ena_pci_ecam_read32(win, rel, dev, 0, 0x00);
+			uint16_t vid = (uint16_t)(vd & 0xFFFFu);
 
-			if ((vd & 0xFFFFu) == 0xFFFFu)
+			if (vid == 0xFFFFu || vid == 0x0000u)
 				continue;
 
 			/* Bit 7 of the header type marks a multi-function
@@ -384,7 +389,8 @@ static int ena_pci_ecam_walk(const volatile void *win, uint8_t start_bus,
 				if (func > 0) {
 					vd = ena_pci_ecam_read32(win, rel, dev,
 								 func, 0x00);
-					if ((vd & 0xFFFFu) == 0xFFFFu)
+					vid = (uint16_t)(vd & 0xFFFFu);
+					if (vid == 0xFFFFu || vid == 0x0000u)
 						continue;
 				}
 				if (match_only &&
@@ -583,6 +589,9 @@ uint32_t ena_pci_conf_read32(uint8_t bus, uint8_t dev, uint8_t func,
 		return ena_pci_ecam_read32(r->win, ena_ecam_off_bus(r, bus),
 					   dev, func, reg);
 
+	if (reg >= 0x100u)
+		return 0xFFFFFFFFu;
+
 	ena_spin_lock(&s_conf_lock);
 	uk_arch_x86_64_outl(ENA_PCI_CONFIG_ADDR,
 			    (1u << 31) | ((uint32_t)bus << 16) |
@@ -603,6 +612,8 @@ void ena_pci_conf_write32(uint8_t bus, uint8_t dev, uint8_t func, uint32_t reg,
 				     func, reg, val);
 		return;
 	}
+	if (reg >= 0x100u)
+		return;
 
 	ena_spin_lock(&s_conf_lock);
 	uk_arch_x86_64_outl(ENA_PCI_CONFIG_ADDR,
@@ -627,6 +638,8 @@ uint8_t ena_pci_conf_read8(uint8_t bus, uint8_t dev, uint8_t func, uint32_t reg)
 	if (r)
 		return ena_pci_ecam_read8(r->win, ena_ecam_off_bus(r, bus), dev,
 					  func, reg);
+	if (reg >= 0x100u)
+		return 0xFFu;
 
 	ena_spin_lock(&s_conf_lock);
 	uk_arch_x86_64_outl(ENA_PCI_CONFIG_ADDR,
@@ -648,6 +661,8 @@ void ena_pci_conf_write8(uint8_t bus, uint8_t dev, uint8_t func, uint32_t reg,
 				    reg, val);
 		return;
 	}
+	if (reg >= 0x100u)
+		return;
 
 	ena_spin_lock(&s_conf_lock);
 	uk_arch_x86_64_outl(ENA_PCI_CONFIG_ADDR,
@@ -855,24 +870,37 @@ static void ena_pci_ecam_setup(void)
 	if (ena_pci_devices_bound())
 		return;
 
-	/* Pass A: spec math, offset 0 names start_bus. */
-	for (i = 0; i < s_nregions; i++)
-		if (ena_pci_ecam_enumerate_from(s_regions[i].win,
-						s_regions[i].start_bus,
-						s_regions[i].end_bus) > 0)
+	/* Pass A: PCI Firmware Spec 4.1.2 absolute addressing (base is
+	 * Bus 0, scan start_bus..end_bus) across all MCFG regions.
+	 * [Ticket 900c11b67b] */
+	{
+		int total_added = 0;
+
+		for (i = 0; i < s_nregions; i++)
+			s_regions[i].abs_mode = 1;
+		for (i = 0; i < s_nregions; i++) {
+			const volatile void *start_win =
+			    (const volatile uint8_t *)s_regions[i].win +
+			    ((uint64_t)s_regions[i].start_bus << 20);
+
+			total_added += ena_pci_ecam_enumerate_from(
+			    start_win, s_regions[i].start_bus,
+			    s_regions[i].end_bus);
+		}
+		if (total_added > 0)
 			return;
 
-	/* Pass B: absolute math, offset 0 names bus 0. Set the mode
-	 * before binding, so the accessors keep the same math for
-	 * the bound device. */
-	for (i = 0; i < s_nregions; i++)
-		s_regions[i].abs_mode = 1;
-	for (i = 0; i < s_nregions; i++)
-		if (ena_pci_ecam_enumerate_from(s_regions[i].win, 0,
-						s_regions[i].end_bus) > 0)
+		/* Pass B: fallback for firmware whose MCFG base points at
+		 * start_bus rather than Bus 0. */
+		for (i = 0; i < s_nregions; i++)
+			s_regions[i].abs_mode = 0;
+		for (i = 0; i < s_nregions; i++)
+			total_added += ena_pci_ecam_enumerate_from(
+			    s_regions[i].win, s_regions[i].start_bus,
+			    s_regions[i].end_bus);
+		if (total_added > 0)
 			return;
-	for (i = 0; i < s_nregions; i++)
-		s_regions[i].abs_mode = 0;
+	}
 	ena_warn("pci: ecam: no ENA device in %u region(s)",
 		 (unsigned)s_nregions);
 	return;

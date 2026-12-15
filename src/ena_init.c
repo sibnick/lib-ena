@@ -358,6 +358,14 @@ int ena_llq_select_params(const struct ena_admin_feature_llq_desc *desc,
 		return -ENOTSUP;
 	if ((desc->entry_size_ctrl_supported & ENA_LLQ_ENTRY_SIZE_128B) == 0)
 		return -ENOTSUP;
+	if (desc->desc_num_before_header_supported != 0 &&
+	    (desc->desc_num_before_header_supported &
+	     ENA_LLQ_NUM_DESCS_BEFORE_HEADER_1) == 0)
+		return -ENOTSUP;
+	if (desc->descriptors_stride_ctrl_supported != 0 &&
+	    (desc->descriptors_stride_ctrl_supported &
+	     ENA_LLQ_SINGLE_DESC_PER_ENTRY) == 0)
+		return -ENOTSUP;
 
 	*entry_size_out = 128;
 	*header_len_out =
@@ -463,14 +471,22 @@ int ena_init_config_llq(struct ena_adapter *adapter)
 	set_req.llq = llq;
 
 	/* Select the layout the driver implements: inline header in a
-	 * 128-byte entry with one descriptor before the header. */
+	 * 128-byte entry with one descriptor before the header. Zero
+	 * reserved and accel_mode fields so GET_FEATURE bytes are not
+	 * echoed back. [Ticket 6f4359479e] */
 	set_req.llq.header_location_ctrl_enabled = ENA_LLQ_INLINE_HEADER;
 	set_req.llq.entry_size_ctrl_enabled = ENA_LLQ_ENTRY_SIZE_128B;
-	if (set_req.llq.desc_num_before_header_supported & 1)
-		set_req.llq.desc_num_before_header_enabled = 1;
-	if (set_req.llq.descriptors_stride_ctrl_supported & 1)
+	if (set_req.llq.desc_num_before_header_supported &
+	    ENA_LLQ_NUM_DESCS_BEFORE_HEADER_1)
+		set_req.llq.desc_num_before_header_enabled =
+		    ENA_LLQ_NUM_DESCS_BEFORE_HEADER_1;
+	if (set_req.llq.descriptors_stride_ctrl_supported &
+	    ENA_LLQ_SINGLE_DESC_PER_ENTRY)
 		set_req.llq.descriptors_stride_ctrl_enabled =
 		    ENA_LLQ_SINGLE_DESC_PER_ENTRY;
+	set_req.llq.reserved1 = 0;
+	set_req.llq.accel_mode[0] = 0;
+	set_req.llq.accel_mode[1] = 0;
 
 	ret = ena_init_exec(adapter, ENA_ADMIN_SET_FEATURE, &set_req,
 			    sizeof(set_req), NULL, 0);

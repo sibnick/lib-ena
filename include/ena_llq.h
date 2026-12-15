@@ -27,13 +27,21 @@ enum ena_llq_entry_size {
 	ENA_LLQ_ENTRY_SIZE_256B = 4,
 };
 
+/* Number of descriptors before inline header (reference/ena_admin_defs.h). */
+enum ena_llq_num_descs_before_header {
+	ENA_LLQ_NUM_DESCS_BEFORE_HEADER_1 = 1,
+	ENA_LLQ_NUM_DESCS_BEFORE_HEADER_2 = 2,
+};
+
 /* Stride control for LLQ descriptor entries (reference/ena_admin_defs.h). */
 enum ena_llq_stride_ctrl {
 	ENA_LLQ_SINGLE_DESC_PER_ENTRY = 1,
 	ENA_LLQ_MULTIPLE_DESCS_PER_ENTRY = 2,
 };
 
-/* Wire format for LLQ Get/Set Feature */
+/* Wire format for LLQ Get/Set Feature (36 bytes, matches
+ * reference/ena_admin_defs.h struct ena_admin_feature_llq_desc).
+ * [Ticket 6f4359479e] */
 struct ena_admin_feature_llq_desc {
 	uint32_t max_llq_num;
 	uint32_t max_llq_depth;
@@ -46,7 +54,7 @@ struct ena_admin_feature_llq_desc {
 	uint16_t descriptors_stride_ctrl_supported;
 	uint16_t descriptors_stride_ctrl_enabled;
 	uint32_t reserved1;
-	uint32_t reserved2;
+	uint32_t accel_mode[2];
 };
 
 /* LLQ Configuration Context */

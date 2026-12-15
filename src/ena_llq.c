@@ -77,6 +77,10 @@ int ena_llq_tx_push(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 		return -EINVAL;
 
 	entry_size = ring->llq_entry_size ? ring->llq_entry_size : 128;
+	if (entry_size < 2 * (uint32_t)sizeof(struct ena_eth_io_tx_desc) ||
+	    entry_size > sizeof(entry_buf) ||
+	    (entry_size % sizeof(uint64_t)) != 0)
+		return -EINVAL;
 	header_cap =
 	    (uint32_t)(entry_size -
 		       2 * (uint32_t)sizeof(struct ena_eth_io_tx_desc));
@@ -193,6 +197,7 @@ int ena_llq_tx_push(struct ena_ring *ring, const struct ena_tx_pkt *pkt,
 
 	/* Advance producer tail index (monotonic unmasked counter) */
 	ring->sq_tail++;
+	ring->sq_descs_inflight++;
 	if ((ring->sq_tail & (ring->sq_depth - 1)) == 0)
 		ring->sq_phase ^= 1;
 

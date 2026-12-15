@@ -244,6 +244,11 @@ static void test_reg_offset_math(void)
 	assert(ena_pci_ecam_reg_offset(255, 31, 7, 0xFFF) == 0x0FFFFFFFull);
 	assert(ena_pci_ecam_reg_offset(3, 12, 4, 0x104) ==
 	       (uint64_t)((3u << 20) | (12u << 15) | (4u << 12) | 0x104u));
+	/* Out-of-range dev/func/reg must be masked to spec widths.
+	 * [Ticket 900c11b67b] */
+	assert(ena_pci_ecam_reg_offset(0, 0xFF, 0xFF, 0xFFFF) ==
+	       ena_pci_ecam_reg_offset(0, 31, 7, 0xFFF));
+
 	printf("[PASS] test_reg_offset_math passed\n");
 }
 
@@ -589,6 +594,12 @@ static void test_ecam_dump(void)
 	n = ena_pci_ecam_scan(win, 0, 1, devs, 8);
 	assert(n == 2);
 	assert(devs[0].dev == 5 && devs[1].dev == 10 && devs[1].func == 3);
+
+	/* All-zero ECAM window must report zero devices (vendor 0x0000
+	 * skipped). [Ticket 900c11b67b] */
+	memset(win, 0, 2 * MOCK_BUS_SIZE);
+	assert(ena_pci_ecam_dump(win, 0, 1, devs, 8) == 0);
+	assert(ena_pci_ecam_scan(win, 0, 1, devs, 8) == 0);
 
 	free(win);
 	printf("[PASS] test_ecam_dump passed\n");

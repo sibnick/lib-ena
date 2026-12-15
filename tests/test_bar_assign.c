@@ -516,9 +516,10 @@ static void test_bridge_window(void)
 	assert(ena_pci_bridge_win_covers(&fab_io, &b, 0xB0000000ULL,
 					 0xB0400000ULL) == 0);
 
-	/* Program a window below 4 GiB with the 64-bit form. */
+	/* Program a window below 4 GiB with the 64-bit form. Reserved
+	 * bits 3:1 stay zero (0xB031, not 0xB03F). [Ticket f37cf5d2ff] */
 	ena_pci_bridge_open_win(&fab_io, &b, 0xB0000000ULL, 0xB0400000ULL);
-	assert(br->regs[0x24 / 4] == (0xB001u | (0xB03Fu << 16)));
+	assert(br->regs[0x24 / 4] == (0xB001u | (0xB031u << 16)));
 	assert(br->regs[0x28 / 4] == 0);
 	assert(br->regs[0x2C / 4] == 0);
 	assert((br->regs[0x04 / 4] & 0x2u) != 0); /* Memory Space Enable */
@@ -529,12 +530,9 @@ static void test_bridge_window(void)
 
 	/* Program a second window above 4 GiB: the opener widens over
 	 * the first range, the upper halves carry the high address
-	 * bits, and the limit rounds up to 1 MiB. The 16-bit halves
-	 * hold bits 31:16 of each end, so the low halves look like
-	 * the first window's base and the second window's
-	 * 0x...42BF end. [Ticket 43fddb4065] */
+	 * bits, and the limit rounds up to 1 MiB. */
 	ena_pci_bridge_open_win(&fab_io, &b, 0x142800000ULL, 0x142B40000ULL);
-	assert(br->regs[0x24 / 4] == (0xB001u | (0x42BFu << 16)));
+	assert(br->regs[0x24 / 4] == (0xB001u | (0x42B1u << 16)));
 	assert(br->regs[0x28 / 4] == 0);
 	assert(br->regs[0x2C / 4] == 1);
 	assert(ena_pci_bridge_win_covers(&fab_io, &b, 0x142800000ULL,
@@ -850,6 +848,62 @@ static void test_pipeline_c7a(void)
 	printf("[PASS] test_pipeline_c7a passed\n");
 }
 
+/* Verify disabled prefetchable window (Base > Limit), COMMAND.MEM enable
+ * on pre-covered windows, multi-function bridge on func > 0, and partial
+ * BAR placement rollback. [Ticket f37cf5d2ff] */
+static void test_bridge_disabled_and_rollback(void)
+{
+	struct mfn *br, *ep;
+	struct ena_pci_bdf b = fab_bdf(1, 0, 0);
+	struct ena_pci_bdf chain[4];
+	uint64_t size[6] = {0}, addr[6] = {0};
+
+	fab_reset();
+	br = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	fab_set_buses(br, 1, 2, 2);
+	/* Disabled prefetchable window: Base=0xFFF1 > Limit=0x0001. */
+	br->regs[0x24 / 4] = 0xFFF1u | (0x0001u << 16);
+	assert(ena_pci_bridge_win_covers(&fab_io, &b, 0x100000000ULL,
+					 0x100400000ULL) == 0);
+	ena_pci_bridge_open_win(&fab_io, &b, 0x100000000ULL, 0x100400000ULL);
+	assert(ena_pci_bridge_win_covers(&fab_io, &b, 0x100000000ULL,
+					 0x100400000ULL) == 1);
+	/* Must not have widened down to 0x00100000 or 0xFFF00000. */
+	assert(ena_pci_bridge_win_covers(&fab_io, &b, 0x00100000ULL,
+					 0x00200000ULL) == 0);
+
+	/* Pre-covered window with COMMAND.MEM cleared must enable MEM. */
+	br->regs[0x04 / 4] = 0;
+	ena_pci_bridge_open_win(&fab_io, &b, 0x100000000ULL, 0x100400000ULL);
+	assert((br->regs[0x04 / 4] & 0x2u) != 0);
+
+	/* Multi-function device: func 0 is Type 0 (0x80), func 1 is Type 1
+	 * bridge to bus 5. */
+	fab_reset();
+	ep = fab_add(0, 3, 0, 0x8086, 0x1234, 0);
+	ep->multifn = 1;
+	br = fab_add(0, 3, 1, 0x8086, 0x5678, 1);
+	fab_set_buses(br, 0, 5, 5);
+	assert(ena_pci_bridge_chain(&fab_io, 0, 5, chain, 4) == 1);
+	assert(chain[0].bus == 0 && chain[0].dev == 3 && chain[0].func == 1);
+
+	/* Partial BAR placement failure must roll back BAR0. */
+	fab_reset();
+	ep = fab_add(5, 0, 0, 0x1D0F, 0xEC20, 0);
+	fab_set_bar(ep, 0, 0, 0x4000, 0);
+	fab_set_bar(ep, 2, 0, 0x200000, 0);
+	size[0] = 0x4000;
+	size[2] = 0x200000;
+	b = fab_bdf(5, 0, 0);
+	/* Aperture of 1 MiB fits BAR0 (16 KiB) but not BAR2 (2 MiB). */
+	assert(ena_pci_bar_place(&fab_io, &b, 0xB0000000ULL, 0x100000ULL, size,
+				 addr) == -ENOSPC);
+	assert(ena_pci_bar_get(&fab_io, &b, 0x10) == 0);
+	assert(addr[0] == 0 && addr[2] == 0);
+
+	printf("[PASS] test_bridge_disabled_and_rollback passed\n");
+}
+
 int main(void)
 {
 	printf("=== BAR assign host tests ===\n");
@@ -868,6 +922,7 @@ int main(void)
 	test_bridge_chain_up();
 	test_bar_place();
 	test_pipeline_c7a();
+	test_bridge_disabled_and_rollback();
 	printf("=== All BAR assign tests passed ===\n");
 	return 0;
 }

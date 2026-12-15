@@ -493,6 +493,55 @@ static void test_llq_rejects_tso4_and_gates_feature(void)
 	printf("[PASS] test_llq_rejects_tso4_and_gates_feature passed\n");
 }
 
+/* Verify 36-byte LLQ feature struct size, capability rejection when
+ * desc_num_before_header or stride_ctrl lacks bit 0, and entry_size
+ * bounds in ena_llq_tx_push(). [Ticket 6f4359479e] */
+static void test_llq_layout_and_entry_bounds(void)
+{
+	printf("[TEST] Running test_llq_layout_and_entry_bounds...\n");
+
+	struct ena_admin_feature_llq_desc desc;
+	struct ena_ring tx_ring;
+	struct ena_tx_pkt pkt;
+	uint8_t dummy_header[128];
+	uint16_t entry_size = 0, header_len = 0, req_id = 0;
+
+	assert(sizeof(desc) == 36);
+
+	memset(&desc, 0, sizeof(desc));
+	desc.header_location_ctrl_supported = ENA_LLQ_INLINE_HEADER;
+	desc.entry_size_ctrl_supported = ENA_LLQ_ENTRY_SIZE_128B;
+	desc.desc_num_before_header_supported =
+	    ENA_LLQ_NUM_DESCS_BEFORE_HEADER_2;
+	assert(ena_llq_select_params(&desc, &entry_size, &header_len) ==
+	       -ENOTSUP);
+
+	desc.desc_num_before_header_supported =
+	    ENA_LLQ_NUM_DESCS_BEFORE_HEADER_1;
+	desc.descriptors_stride_ctrl_supported =
+	    ENA_LLQ_MULTIPLE_DESCS_PER_ENTRY;
+	assert(ena_llq_select_params(&desc, &entry_size, &header_len) ==
+	       -ENOTSUP);
+
+	desc.descriptors_stride_ctrl_supported = ENA_LLQ_SINGLE_DESC_PER_ENTRY;
+	assert(ena_llq_select_params(&desc, &entry_size, &header_len) == 0);
+	assert(entry_size == 128 && header_len == 96);
+
+	memset(&tx_ring, 0, sizeof(tx_ring));
+	memset(&pkt, 0, sizeof(pkt));
+	tx_ring.ring_type = ENA_RING_TYPE_TX;
+	tx_ring.is_llq = true;
+	tx_ring.push_buf_virt = dummy_header;
+
+	/* entry_size below 2 * sizeof(desc) or above entry_buf[256]. */
+	tx_ring.llq_entry_size = 16;
+	assert(ena_llq_tx_push(&tx_ring, &pkt, NULL, 0, &req_id) == -EINVAL);
+	tx_ring.llq_entry_size = 512;
+	assert(ena_llq_tx_push(&tx_ring, &pkt, NULL, 0, &req_id) == -EINVAL);
+
+	printf("[PASS] test_llq_layout_and_entry_bounds passed\n");
+}
+
 int main(void)
 {
 	printf("========================================\n");
@@ -506,9 +555,10 @@ int main(void)
 	test_llq_tx_push_fallback_standard();
 	test_llq_invalid_args();
 	test_llq_rejects_tso4_and_gates_feature();
+	test_llq_layout_and_entry_bounds();
 
 	printf("========================================\n");
-	printf("ALL PHASE 9 LLQ TESTS PASSED (7/7)      \n");
+	printf("ALL PHASE 9 LLQ TESTS PASSED (8/8)      \n");
 	printf("========================================\n");
 	return 0;
 }
