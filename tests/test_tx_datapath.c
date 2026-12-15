@@ -480,7 +480,7 @@ static void test_tx_submit_tso_meta_desc(void)
 	assert(ring->sq_tail == 2);
 	assert(ring->sq_descs_inflight == 2);
 	assert(ring->buffers.tx_bufs[0].num_descs == 2);
-	assert(ena_tx_free_space(ring) == 15);
+	assert(ena_tx_free_space(ring) == 14);
 
 	meta = (const struct ena_eth_io_tx_meta_desc *)ring->sq_virt;
 	desc = (const struct ena_eth_io_tx_desc *)ring->sq_virt;
@@ -580,7 +580,7 @@ static void test_tx_submit_tso_slot_exhaustion(void)
 	 * TSO pair (2 slots) fits at a time. */
 	assert(ena_tx_submit(ring, &pkt, &req_id) == 0);
 	assert(ring->sq_descs_inflight == 2);
-	assert(ena_tx_free_space(ring) == 3);
+	assert(ena_tx_free_space(ring) == 2);
 
 	/* A second TSO pair would need 4 of 3 usable slots: back off. */
 	assert(ena_tx_submit(ring, &pkt, &req_id) == -EBUSY);
@@ -671,6 +671,71 @@ static void test_tx_submit_tso_phase_wrap(void)
 	printf("[PASS] test_tx_submit_tso_phase_wrap passed\n");
 }
 
+/* Plain TX frames must obey the SQ descriptor budget when TSO pairs are
+ * in flight. On a depth-4 ring, 1 TSO pair (2 slots) plus 2 plain frames
+ * fill all 4 slots while 1 req_id is still free; a 3rd plain frame must
+ * return -EBUSY instead of lapping the ring. [Ticket e456291ce8] */
+static void test_tx_submit_mixed_tso_plain_budget(void)
+{
+	printf("[TEST] Running test_tx_submit_mixed_tso_plain_budget...\n");
+
+	struct mock_ena_hw hw;
+	struct ena_adapter adapter;
+	struct ena_ring *ring = NULL;
+	struct ena_tx_pkt tso_pkt, plain_pkt;
+	uint16_t req_id;
+	unsigned int cleaned = 0;
+
+	assert(setup_adapter(&hw, &adapter) == 0);
+	assert(ena_ring_alloc(&adapter, 0, ENA_RING_TYPE_TX, 4, 4, &ring) == 0);
+	assert(ena_ring_create_hw(ring, 0) == 0);
+
+	memset(&tso_pkt, 0, sizeof(tso_pkt));
+	tso_pkt.phys_addr = 0x2000;
+	tso_pkt.len = 2950;
+	tso_pkt.tso_en = true;
+	tso_pkt.mss = 1448;
+	tso_pkt.header_len = 54;
+	tso_pkt.l3_hdr_off = 14;
+	tso_pkt.l3_hdr_len = 20;
+	tso_pkt.l4_hdr_len_words = 5;
+
+	memset(&plain_pkt, 0, sizeof(plain_pkt));
+	plain_pkt.phys_addr = 0x3000;
+	plain_pkt.len = 64;
+
+	assert(ena_tx_submit(ring, &tso_pkt, &req_id) == 0);
+	assert(ring->sq_descs_inflight == 2);
+	assert(ena_tx_free_space(ring) == 2);
+
+	assert(ena_tx_submit(ring, &plain_pkt, &req_id) == 0);
+	assert(ring->sq_descs_inflight == 3);
+	assert(ena_tx_free_space(ring) == 1);
+
+	assert(ena_tx_submit(ring, &plain_pkt, &req_id) == 0);
+	assert(ring->sq_descs_inflight == 4);
+	assert(ring->free_req_count == 1);
+	assert(ena_tx_free_space(ring) == 0);
+
+	/* All 4 SQ slots are occupied even though 1 req_id is free. */
+	assert(ena_tx_submit(ring, &plain_pkt, &req_id) == -EBUSY);
+	assert(ring->sq_tail == 4);
+	assert(ring->sq_descs_inflight == 4);
+
+	/* Completing the TSO pair frees 2 SQ slots so plain frames fit. */
+	mock_ena_hw_emulate_tx(&hw, ring, 1);
+	assert(ena_tx_poll_completions(ring, 4, &cleaned) == 1);
+	assert(ring->sq_descs_inflight == 2);
+	assert(ena_tx_free_space(ring) == 2);
+	assert(ena_tx_submit(ring, &plain_pkt, &req_id) == 0);
+
+	assert(ena_ring_destroy_hw(ring) == 0);
+	ena_ring_free(ring);
+	ena_admin_fini(&adapter);
+
+	printf("[PASS] test_tx_submit_mixed_tso_plain_budget passed\n");
+}
+
 int main(void)
 {
 	printf("========================================\n");
@@ -688,9 +753,10 @@ int main(void)
 	test_tx_submit_tso_meta_desc();
 	test_tx_submit_tso_slot_exhaustion();
 	test_tx_submit_tso_phase_wrap();
+	test_tx_submit_mixed_tso_plain_budget();
 
 	printf("========================================\n");
-	printf("ALL PHASE 5 TX TESTS PASSED (11/11)      \n");
+	printf("ALL PHASE 5 TX TESTS PASSED (12/12)      \n");
 	printf("========================================\n");
 	return 0;
 }

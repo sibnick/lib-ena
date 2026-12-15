@@ -538,11 +538,14 @@ static void test_mcfg_multi(void)
 	assert(one.segment == 0 && one.base == 0xB0000000ull);
 	assert(one.start_bus == 20 && one.end_bus == 30);
 
-	/* max below the entry count: count reports all, storage stays
-	 * inside the caller's bound. */
+	/* max below the entry count: return the number copied so
+	 * callers can safely index outs[0..n-1]. [Ticket 6ca1852457] */
+	memset(infos, 0, sizeof(infos));
 	n = ena_acpi_find_mcfg_all(rsdp, infos, 1);
-	assert(n == 2);
+	assert(n == 1);
 	assert(infos[0].segment == 1);
+	assert(infos[1].base == 0);
+	assert(ena_acpi_find_mcfg_all(rsdp, NULL, 0) == 2);
 
 	free(b);
 	printf("[PASS] test_mcfg_multi passed\n");

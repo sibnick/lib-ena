@@ -422,6 +422,77 @@ static void test_llq_invalid_args(void)
 	printf("[PASS] test_llq_invalid_args passed\n");
 }
 
+/* When LLQ is active, info_get must not advertise UK_NETDEV_F_TSO4 and
+ * txq_xmit must reject GSO/TSO4 frames with -EOPNOTSUPP instead of
+ * falling through to host-memory SQ submission. [Ticket 2210013804] */
+static void test_llq_rejects_tso4_and_gates_feature(void)
+{
+	printf("[TEST] Running test_llq_rejects_tso4_and_gates_feature...\n");
+
+	struct mock_ena_hw hw;
+	struct ena_adapter adapter;
+	struct uk_netdev *netdev;
+	struct uk_netdev_conf conf;
+	struct uk_netdev_info info;
+	struct uk_netbuf *tx_buf;
+	uint8_t bar2_memory[65536];
+	uint8_t pkt_data[256];
+	const struct ena_eth_io_tx_desc *host_desc;
+
+	memset(bar2_memory, 0, sizeof(bar2_memory));
+	memset(pkt_data, 0, sizeof(pkt_data));
+	/* Minimal Ethernet + IPv4 + TCP header so classify marks tso_en. */
+	pkt_data[12] = 0x08;
+	pkt_data[13] = 0x00;
+	pkt_data[14] = 0x45;
+	pkt_data[23] = 0x06;
+	pkt_data[46] = 0x50;
+
+	assert(setup_test_adapter_llq(&hw, &adapter, bar2_memory,
+				      sizeof(bar2_memory)) == 0);
+	hw.dev_llq_bar_size = sizeof(bar2_memory);
+	adapter.offload_tx_caps |= ENA_ADMIN_OFFLOAD_TX_TSO_IPV4;
+	assert(adapter.llq_info.enabled == true);
+
+	netdev = ena_netdev_alloc(&adapter);
+	assert(netdev != NULL);
+
+	memset(&info, 0, sizeof(info));
+	assert(netdev->ops->info_get(netdev, &info) == 0);
+	assert((info.features & UK_NETDEV_F_TSO4) == 0);
+
+	memset(&conf, 0, sizeof(conf));
+	conf.nb_rx_queues = 1;
+	conf.nb_tx_queues = 1;
+	assert(netdev->ops->configure(netdev, &conf) == 0);
+	assert(netdev->ops->rxq_configure(netdev, 0, 16, NULL) == 0);
+	assert(netdev->ops->txq_configure(netdev, 0, 16, NULL) == 0);
+	assert(netdev->ops->dev_start(netdev) == 0);
+	assert(adapter.tx_rings[0]->is_llq == true);
+
+	tx_buf = calloc(1, sizeof(*tx_buf));
+	assert(tx_buf != NULL);
+	tx_buf->data = pkt_data;
+	tx_buf->phys_addr = 0x50002000;
+	tx_buf->len = sizeof(pkt_data);
+	tx_buf->flags = UK_NETBUF_F_GSO_TCPV4 | UK_NETBUF_F_PARTIAL_CSUM;
+	tx_buf->gso_size = 1448;
+	tx_buf->header_len = 54;
+
+	assert(netdev->ops->txq_xmit(netdev, 0, tx_buf) == -EOPNOTSUPP);
+	assert(adapter.tx_rings[0]->sq_tail == 0);
+	host_desc =
+	    (const struct ena_eth_io_tx_desc *)adapter.tx_rings[0]->sq_virt;
+	assert(host_desc[0].len_ctrl == 0);
+
+	assert(netdev->ops->dev_stop(netdev) == 0);
+	free(tx_buf);
+	ena_admin_fini(&adapter);
+	ena_netdev_free(netdev);
+
+	printf("[PASS] test_llq_rejects_tso4_and_gates_feature passed\n");
+}
+
 int main(void)
 {
 	printf("========================================\n");
@@ -434,9 +505,10 @@ int main(void)
 	test_llq_tx_push_direct();
 	test_llq_tx_push_fallback_standard();
 	test_llq_invalid_args();
+	test_llq_rejects_tso4_and_gates_feature();
 
 	printf("========================================\n");
-	printf("ALL PHASE 9 LLQ TESTS PASSED (6/6)      \n");
+	printf("ALL PHASE 9 LLQ TESTS PASSED (7/7)      \n");
 	printf("========================================\n");
 	return 0;
 }
