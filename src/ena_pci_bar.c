@@ -73,6 +73,19 @@ static uint64_t align_up(uint64_t v, uint64_t a)
 	return (v + a - 1) & ~(a - 1);
 }
 
+void ena_pci_bridge_read_regs(const struct ena_pci_cfg_io *io,
+			      const struct ena_pci_bdf *br,
+			      struct ena_pci_bridge_regs *regs)
+{
+	regs->command = io->read32(io->ctx, br->bus, br->dev, br->func,
+				   ENA_DEV_REG_COMMAND) &
+			0xFFFFu;
+	regs->mem = io->read32(io->ctx, br->bus, br->dev, br->func,
+			       ENA_BRIDGE_REG_MEM_BASE);
+	regs->pref = io->read32(io->ctx, br->bus, br->dev, br->func,
+				ENA_BRIDGE_REG_PREF_BASE);
+}
+
 int ena_pci_bar_type(uint32_t bar_lo)
 {
 	if (bar_lo & 0x1u)
@@ -728,6 +741,12 @@ static void glue_write8(void *ctx, uint8_t bus, uint8_t dev, uint8_t func,
 /* Verdict line. The boot print and the probe-halt re-print share
  * it, like the config-path snapshot. [Ticket da09e89ac1] */
 static char s_bar_line[256];
+static char s_bridge_regs_line[1024];
+
+const char *ena_pci_bridge_regs_snapshot(void)
+{
+	return s_bridge_regs_line;
+}
 
 const char *ena_pci_bar_assign_snapshot(void)
 {
@@ -1037,6 +1056,7 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 					  glue_read8, glue_write8};
 	uint64_t size[6] = {0}, addr[6] = {0};
 	struct ena_pci_bdf chain[8];
+	struct ena_pci_bridge_regs before[8], after[8], assigned[8];
 	int nchain = -1, nocc, i, placed, want64 = 1, have = 0;
 	int mem_ok = 0, mem_try = 0;
 	uint64_t total = 0, ap = 0, ap_size, ap_align = ENA_PCI_BAR_WIN_GRAN;
@@ -1136,6 +1156,7 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 			 (unsigned)b->bus);
 	} else {
 		for (i = 0; i < nchain; i++) {
+			ena_pci_bridge_read_regs(&io, &chain[i], &before[i]);
 			ena_info("bar assign: bridge %02x:%02x.%u win to "
 				 "0x%lx+0x%lx",
 				 (unsigned)chain[i].bus, (unsigned)chain[i].dev,
@@ -1161,6 +1182,7 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 				ena_pci_bridge_open_win(&io, &chain[i], ap,
 							ap + ap_size);
 			}
+			ena_pci_bridge_read_regs(&io, &chain[i], &after[i]);
 		}
 	}
 	bar_dump_bridge_tree(&io, nchain > 0 ? chain : NULL,
@@ -1168,6 +1190,26 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b)
 
 	/* 4. Write the BARs and verify the readback. */
 	placed = ena_pci_bar_place(&io, b, ap, ap_size, size, addr);
+	{
+		char *p = s_bridge_regs_line;
+		int room = (int)sizeof(s_bridge_regs_line);
+
+		btree_append(&p, &room, "pci: brregs n=%d",
+			     nchain > 0 ? nchain : 0);
+		for (i = 0; i < nchain; i++) {
+			ena_pci_bridge_read_regs(&io, &chain[i], &assigned[i]);
+			btree_append(
+			    &p, &room,
+			    " %02x:%02x.%u c=%04x/%04x/%04x"
+			    " m=%08x/%08x/%08x p=%08x/%08x/%08x",
+			    (unsigned)chain[i].bus, (unsigned)chain[i].dev,
+			    (unsigned)chain[i].func, before[i].command,
+			    after[i].command, assigned[i].command,
+			    before[i].mem, after[i].mem, assigned[i].mem,
+			    before[i].pref, after[i].pref, assigned[i].pref);
+		}
+		ena_info("%s", s_bridge_regs_line);
+	}
 	if (placed == -EIO) {
 		bar_fail("BAR readback mismatch");
 		return placed;

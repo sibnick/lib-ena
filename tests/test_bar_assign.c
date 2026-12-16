@@ -508,6 +508,27 @@ static void test_bridge_chain_deep(void)
 	printf("[PASS] test_bridge_chain_deep passed\n");
 }
 
+static void test_bridge_regs_read_only(void)
+{
+	struct mfn *br;
+	struct ena_pci_bdf b = fab_bdf(1, 0, 0);
+	struct ena_pci_bridge_regs regs;
+	uint64_t writes;
+
+	fab_reset();
+	br = fab_add(1, 0, 0, 0x1D0F, 0x0200, 1);
+	br->regs[0x04 / 4] = 0xA5A50006u;
+	br->regs[0x20 / 4] = 0xBBE0BBE0u;
+	br->regs[0x24 / 4] = 0x12345671u;
+	writes = g_fab.writes;
+	ena_pci_bridge_read_regs(&fab_io, &b, &regs);
+	assert(regs.command == 0x0006u);
+	assert(regs.mem == 0xBBE0BBE0u);
+	assert(regs.pref == 0x12345671u);
+	assert(g_fab.writes == writes);
+	printf("[PASS] test_bridge_regs_read_only passed\n");
+}
+
 static void test_bridge_window(void)
 {
 	struct mfn *br;
@@ -923,6 +944,7 @@ int main(void)
 	test_bridge_chain();
 	test_bridge_chain_hw_bytes();
 	test_bridge_chain_deep();
+	test_bridge_regs_read_only();
 	test_bridge_window();
 	test_bridge_mem_window();
 	test_bridge_chain_up();

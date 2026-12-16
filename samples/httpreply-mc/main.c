@@ -84,6 +84,7 @@ const char *ena_pci_bar_assign_snapshot(void);
  * [Ticket 43fddb4065]
  */
 const char *ena_pci_bridge_tree_snapshot(void);
+const char *ena_pci_bridge_regs_snapshot(void);
 
 /*
  * Offload caps snapshot ("offload: tx_caps=..."). It lives in
@@ -2299,6 +2300,9 @@ int main(int argc, char **argv)
 	if (*ena_pci_bridge_tree_snapshot())
 		printf("httpreply-mc: [DIAGNOSTIC] %s\n",
 		       ena_pci_bridge_tree_snapshot());
+	if (*ena_pci_bridge_regs_snapshot())
+		printf("httpreply-mc: [DIAGNOSTIC] %s\n",
+		       ena_pci_bridge_regs_snapshot());
 	if (*ena_offload_caps_snapshot())
 		printf("httpreply-mc: [DIAGNOSTIC] %s\n",
 		       ena_offload_caps_snapshot());

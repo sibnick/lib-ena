@@ -54,6 +54,18 @@ struct ena_pci_cfg_io {
 		       uint32_t reg, uint8_t val);
 };
 
+/* Raw bridge config values for the routing diagnostic. */
+struct ena_pci_bridge_regs {
+	uint32_t command;
+	uint32_t mem;
+	uint32_t pref;
+};
+
+/* Read the command and window registers without changing them. */
+void ena_pci_bridge_read_regs(const struct ena_pci_cfg_io *io,
+			      const struct ena_pci_bdf *br,
+			      struct ena_pci_bridge_regs *regs);
+
 /* BAR kinds decoded from the low dword type bits. */
 #define ENA_PCI_BAR_NONE 0  /* no address, not memory, or zero */
 #define ENA_PCI_BAR_IO 1    /* I/O space BAR */
@@ -234,6 +246,9 @@ int ena_pci_bar_try_assign(const struct ena_pci_bdf *b);
  * it, because the host console ring holds about 2.8 KB.
  */
 const char *ena_pci_bar_assign_snapshot(void);
+
+/* Read-only bridge command and window snapshots around assignment. */
+const char *ena_pci_bridge_regs_snapshot(void);
 
 /*
  * One-line bridge-tree forensic snapshot: "pci: brtree n=<n>
