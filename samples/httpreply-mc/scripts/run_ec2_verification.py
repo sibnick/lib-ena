@@ -44,7 +44,7 @@ from aws_env import summary as aws_settings
 BLOCK_SIZE = 524288  # 512 KiB EBS direct block size
 
 
-def run_cmd(cmd, check=True, capture=True):
+def run_cmd(cmd, check=True, capture=True, timeout=None):
     cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
     print(f"[CMD] {cmd_str}")
     res = subprocess.run(
@@ -54,6 +54,7 @@ def run_cmd(cmd, check=True, capture=True):
         stdout=subprocess.PIPE if capture else None,
         stderr=subprocess.PIPE if capture else None,
         text=True,
+        timeout=timeout,
     )
     return res.stdout.strip() if capture and res.stdout else ""
 
@@ -259,28 +260,50 @@ def create_bootable_disk_uefi(kernel_efi_path, sample_dir, cmdline):
     return disk_raw
 
 
-def upload_ebs_snapshot(disk_raw, sample_dir):
+def tracked_create(cmd, key, on_created):
+    """Record an AWS ID before handling an interrupt."""
+    if on_created is None:
+        return json.loads(run_cmd(cmd))[key]
+    import signal
+
+    blocked = {signal.SIGINT, signal.SIGTERM, signal.SIGALRM}
+    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
+    try:
+        ident = json.loads(run_cmd(cmd, timeout=30))[key]
+        on_created(ident)
+        return ident
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
+def upload_ebs_snapshot(disk_raw, sample_dir, on_created=None, run_token=None):
     print("==================================================")
     print("Step 2: Uploading Disk to EBS Snapshot via EBS Direct API...")
     print("==================================================")
     desc = f"Unikraft-ENA-httpreply-mc-{int(time.time())}"
-    start_out = run_cmd(
-        [
-            "aws",
-            "ebs",
-            "start-snapshot",
-            "--volume-size",
-            "1",
-            "--description",
-            desc,
-            "--region",
-            AWS_REGION,
-            "--output",
-            "json",
+    cmd = [
+        "aws",
+        "ebs",
+        "start-snapshot",
+        "--volume-size",
+        "1",
+        "--description",
+        desc,
+        "--region",
+        AWS_REGION,
+        "--output",
+        "json",
+    ]
+    if run_token:
+        cmd += [
+            "--client-token",
+            run_token,
+            "--timeout",
+            "10",
+            "--tags",
+            f"Key=ProbeRun,Value={run_token}",
         ]
-    )
-    start_data = json.loads(start_out)
-    snapshot_id = start_data["SnapshotId"]
+    snapshot_id = tracked_create(cmd, "SnapshotId", on_created)
     print(f"[INFO] Started EBS Snapshot: {snapshot_id}")
 
     disk_size = disk_raw.stat().st_size
@@ -375,7 +398,7 @@ def upload_ebs_snapshot(disk_raw, sample_dir):
     return snapshot_id
 
 
-def register_ami(snapshot_id, boot_mode="legacy-bios"):
+def register_ami(snapshot_id, boot_mode="legacy-bios", on_created=None, run_token=None):
     print("==================================================")
     print("Step 3: Registering ENA-Enabled AMI...")
     print("==================================================")
@@ -392,37 +415,40 @@ def register_ami(snapshot_id, boot_mode="legacy-bios"):
         }
     ]
 
-    reg_out = run_cmd(
-        [
-            "aws",
-            "ec2",
-            "register-image",
-            "--name",
-            ami_name,
-            "--description",
-            "Unikraft httpreply-mc Server with Native AWS ENA Driver",
-            "--architecture",
-            "x86_64",
-            "--virtualization-type",
-            "hvm",
-            "--root-device-name",
-            "/dev/sda1",
-            "--ena-support",
-            # Boot mode pin. The BIOS/MBR GRUB disk needs legacy-bios,
-            # so Nitro v4+ hosts do not pick UEFI by default and fail to
-            # boot it. The UEFI disk built by create_bootable_disk_uefi
-            # registers with boot_mode="uefi" instead. [Ticket 4c93afcdfc]
-            "--boot-mode",
-            boot_mode,
-            "--block-device-mappings",
-            json.dumps(block_device_mapping),
-            "--region",
-            AWS_REGION,
-            "--output",
-            "json",
+    cmd = [
+        "aws",
+        "ec2",
+        "register-image",
+        "--name",
+        ami_name,
+        "--description",
+        "Unikraft httpreply-mc Server with Native AWS ENA Driver",
+        "--architecture",
+        "x86_64",
+        "--virtualization-type",
+        "hvm",
+        "--root-device-name",
+        "/dev/sda1",
+        "--ena-support",
+        # Boot mode pin. The BIOS/MBR GRUB disk needs legacy-bios,
+        # so Nitro v4+ hosts do not pick UEFI by default and fail to
+        # boot it. The UEFI disk built by create_bootable_disk_uefi
+        # registers with boot_mode="uefi" instead. [Ticket 4c93afcdfc]
+        "--boot-mode",
+        boot_mode,
+        "--block-device-mappings",
+        json.dumps(block_device_mapping),
+        "--region",
+        AWS_REGION,
+        "--output",
+        "json",
+    ]
+    if run_token:
+        cmd += [
+            "--tag-specifications",
+            f"ResourceType=image,Tags=[{{Key=ProbeRun,Value={run_token}}}]",
         ]
-    )
-    ami_id = json.loads(reg_out)["ImageId"]
+    ami_id = tracked_create(cmd, "ImageId", on_created)
     print(f"[SUCCESS] AMI Registered: {ami_id} ({ami_name})")
 
     print("[INFO] Waiting for AMI state to become 'available'...")
