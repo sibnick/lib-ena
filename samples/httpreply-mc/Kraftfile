@@ -6,7 +6,7 @@ description: Official Unikraft multi-core HTTP reply benchmark server (threaded 
 
 unikraft:
   source: github.com/sibnick/unikraft
-  version: feature/ena-gcp-common
+  version: integration/smp-scalability
   kconfig:
     CONFIG_OPTIMIZE_PERF: "y"
     CONFIG_OPTIMIZE_LTO: "y"
