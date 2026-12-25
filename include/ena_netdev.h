@@ -84,6 +84,7 @@ struct ena_uk_device {
 #define to_enadevice(ndev) __containerof(ndev, struct ena_uk_device, netdev)
 
 extern const struct uk_netdev_ops ena_ops;
+void ena_netdev_notify_rx_event(struct ena_adapter *adapter, uint16_t qid);
 
 /**
  * Receive a single packet from the specified RX queue (Unikraft native mode).

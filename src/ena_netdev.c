@@ -1413,7 +1413,89 @@ void ena_netdev_free(struct uk_netdev *netdev)
 	ena_netdev_teardown(to_enadevice(netdev));
 }
 
+static inline int ena_rx_ring_has_pending(const struct ena_ring *ring)
+{
+	const struct ena_eth_io_rx_cdesc_base *cdesc_ring;
+	const struct ena_eth_io_rx_cdesc_base *cdesc;
+	uint32_t status_val;
+	uint8_t phase;
+
+	if (!ring || !ring->hw_valid || !ring->cq_virt || ring->cq_depth == 0)
+		return 0;
+	cdesc_ring = (const struct ena_eth_io_rx_cdesc_base *)ring->cq_virt;
+	cdesc = &cdesc_ring[ring->cq_head & (ring->cq_depth - 1)];
+	status_val = ena_le32_to_cpu(*(volatile const uint32_t *)&cdesc->status);
+	phase = (uint8_t)((status_val & ENA_ETH_IO_RX_CDESC_BASE_PHASE_MASK) >>
+			  ENA_ETH_IO_RX_CDESC_BASE_PHASE_SHIFT);
+	return (phase == ring->cq_phase) ? 1 : 0;
+}
+
+static int ena_netdev_rxq_intr_enable(struct uk_netdev *dev,
+				      struct uk_netdev_rx_queue *queue)
+{
+	struct ena_uk_device *edev = to_enadevice(dev);
+	struct ena_adapter *adapter = &edev->adapter;
+	uint16_t qid;
+	uint32_t vec_id;
+
+	if (!queue || !adapter->irq_vectors)
+		return -ENOTSUP;
+#if !defined(CONFIG_LIBENA_MSIX)
+	return -ENOTSUP;
+#endif
+	qid = queue->queue_id;
+	vec_id = (uint32_t)qid + 1u;
+	if (vec_id >= adapter->num_irq_vectors)
+		return -EINVAL;
+
+	adapter->irq_vectors[vec_id].napi_mode = true;
+	if (ena_rx_ring_has_pending(queue->ring)) {
+		adapter->irq_vectors[vec_id].masked = true;
+		return 1;
+	}
+
+	ena_intr_unmask_rx_queue(adapter, qid);
+	ena_mb();
+
+	if (ena_rx_ring_has_pending(queue->ring)) {
+		adapter->irq_vectors[vec_id].masked = true;
+		return 1;
+	}
+	return 0;
+}
+
+static int ena_netdev_rxq_intr_disable(struct uk_netdev *dev,
+				       struct uk_netdev_rx_queue *queue)
+{
+	struct ena_uk_device *edev = to_enadevice(dev);
+	struct ena_adapter *adapter = &edev->adapter;
+	uint32_t vec_id;
+
+	if (!queue || !adapter->irq_vectors)
+		return -ENOTSUP;
+#if !defined(CONFIG_LIBENA_MSIX)
+	return -ENOTSUP;
+#endif
+	vec_id = (uint32_t)queue->queue_id + 1u;
+	if (vec_id >= adapter->num_irq_vectors)
+		return -EINVAL;
+
+	adapter->irq_vectors[vec_id].napi_mode = true;
+	adapter->irq_vectors[vec_id].masked = true;
+	return 0;
+}
+
+void ena_netdev_notify_rx_event(struct ena_adapter *adapter, uint16_t qid)
+{
+	struct ena_uk_device *edev =
+	    __containerof(adapter, struct ena_uk_device, adapter);
+	if (edev->netdev._data && qid < CONFIG_LIBUKNETDEV_MAXNBQUEUES)
+		uk_netdev_drv_rx_event(&edev->netdev, qid);
+}
+
 const struct uk_netdev_ops ena_ops = {
+    .rxq_intr_enable = ena_netdev_rxq_intr_enable,
+    .rxq_intr_disable = ena_netdev_rxq_intr_disable,
     .info_get = ena_netdev_info_get,
     .rxq_info_get = ena_netdev_rxq_info_get,
     .txq_info_get = ena_netdev_txq_info_get,

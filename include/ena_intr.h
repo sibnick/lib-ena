@@ -28,6 +28,7 @@ struct ena_irq_vector {
 	uint16_t queue_id;
 	bool is_admin;
 	bool masked;
+	bool napi_mode;
 	uint32_t moderation_interval_usec;
 	uint32_t intr_count;
 };
@@ -122,6 +123,7 @@ int ena_intr_mask_vector(struct ena_adapter *adapter, uint32_t vector_id);
  * @return 0 on success, or a negative errno value on error.
  */
 int ena_intr_unmask_vector(struct ena_adapter *adapter, uint32_t vector_id);
+int ena_intr_unmask_rx_queue(struct ena_adapter *adapter, uint16_t qid);
 
 /**
  * Mask all configured MSI-X interrupt vectors on the adapter.
