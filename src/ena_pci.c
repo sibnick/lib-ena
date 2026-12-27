@@ -417,6 +417,14 @@ int ena_pci_add_dev(struct pci_device *pdev)
 	edev->netdev.rx_one = ena_netdev_rx_one;
 	edev->netdev.tx_one = ena_netdev_tx_one;
 	edev->netdev.ops = &ena_ops;
+	/* Optional burst hooks: present when the core's uk_netdev struct
+	 * carries the fields (burst API added [Ticket b2eb2eeba8]). With
+	 * an older core these lines vanish and the uknetdev fallback
+	 * wrapper still gives the same API to consumers. */
+#if defined(__Unikraft__) && defined(UK_NETDEV_HAS_BURST_API)
+	edev->netdev.tx_burst = ena_netdev_tx_burst;
+	edev->netdev.rx_burst = ena_netdev_rx_burst;
+#endif
 
 	ret = uk_netdev_drv_register(&edev->netdev, uk_alloc_get_default(),
 				     "ena");

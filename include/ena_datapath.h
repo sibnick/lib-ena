@@ -707,6 +707,11 @@ void ena_rx_doorbell(struct ena_ring *ring);
 int ena_rx_poll(struct ena_ring *ring, struct ena_rx_pkt *pkts,
 		unsigned int max_pkts, unsigned int *dropped_count);
 
+int ena_rx_poll_nokick(struct ena_ring *ring, struct ena_rx_pkt *pkts,
+		       unsigned int max_pkts, unsigned int *dropped_count);
+
+void ena_rx_cq_doorbell(struct ena_ring *ring);
+
 /**
  * Dump ring diagnostic state to the log.
  *

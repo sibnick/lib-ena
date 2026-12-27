@@ -183,8 +183,15 @@ void ena_rx_doorbell(struct ena_ring *ring)
 	ena_mb();
 }
 
-int ena_rx_poll(struct ena_ring *ring, struct ena_rx_pkt *pkts,
-		unsigned int max_pkts, unsigned int *dropped_count)
+/* Ring-layer reap. cq_kick selects whether the completion-queue doorbell
+ * (the write that publishes cq_head and releases CQ slots back to the
+ * device) rings at the end of this call. The single-packet path keeps it
+ * inline; the burst path defers it so one doorbell covers the whole batch,
+ * which on real hardware is one less posted write per frame. [Ticket
+ * b2eb2eeba8] */
+int ena_rx_poll_core(struct ena_ring *ring, struct ena_rx_pkt *pkts,
+		     unsigned int max_pkts, unsigned int *dropped_count,
+		     int cq_kick)
 {
 	const struct ena_eth_io_rx_cdesc_base *cdesc_ring;
 	const struct ena_eth_io_rx_cdesc_base *cdesc;
@@ -332,7 +339,7 @@ int ena_rx_poll(struct ena_ring *ring, struct ena_rx_pkt *pkts,
 		rcvd++;
 	}
 
-	if (rcvd > 0 && ring->cq_db)
+	if (rcvd > 0 && cq_kick && ring->cq_db)
 		ena_reg_write32(ring->cq_db, ring->cq_head);
 
 	ena_ring_unlock(ring);
@@ -368,4 +375,29 @@ int ena_rx_poll(struct ena_ring *ring, struct ena_rx_pkt *pkts,
 #endif
 
 	return (int)rcvd;
+}
+
+int ena_rx_poll(struct ena_ring *ring, struct ena_rx_pkt *pkts,
+		unsigned int max_pkts, unsigned int *dropped_count)
+{
+	return ena_rx_poll_core(ring, pkts, max_pkts, dropped_count, 1);
+}
+
+int ena_rx_poll_nokick(struct ena_ring *ring, struct ena_rx_pkt *pkts,
+		       unsigned int max_pkts, unsigned int *dropped_count)
+{
+	return ena_rx_poll_core(ring, pkts, max_pkts, dropped_count, 0);
+}
+
+/* Publish the completion-queue consumer head. Counterpart of the deferred
+ * poll above: the burst path calls this once after draining a batch.
+ * [Ticket b2eb2eeba8] */
+void ena_rx_cq_doorbell(struct ena_ring *ring)
+{
+	if (!ring || !ring->hw_valid || !ring->cq_db)
+		return;
+
+	ena_wmb();
+	ena_reg_write32(ring->cq_db, ring->cq_head);
+	ena_mb();
 }
