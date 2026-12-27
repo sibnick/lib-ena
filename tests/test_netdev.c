@@ -1918,6 +1918,269 @@ static void test_netdev_reconfigure_queue_count(void)
 	printf("[PASS] test_netdev_reconfigure_queue_count passed\n");
 }
 
+/*
+ * Stop must free and clear every fragment of a partial RX chain.
+ * [Ticket 77ba332003]
+ */
+static void test_netdev_rx_stop_frees_partial_chain(void)
+{
+	struct uk_netdev *netdev;
+	struct uk_netdev_conf conf;
+	struct uk_netdev_rxqueue_conf rx_conf;
+	struct uk_netdev_txqueue_conf tx_conf;
+	struct ena_ring *rx_ring;
+	struct uk_netdev_rx_queue *rxq;
+	struct uk_netbuf *rx_buf = NULL;
+	unsigned int refilled;
+	uint8_t *slot_virt;
+
+	assert(setup_test_adapter(&g_hw, &g_adapter) == 0);
+	netdev = ena_netdev_alloc(&g_adapter);
+	assert(netdev != NULL);
+
+	memset(&conf, 0, sizeof(conf));
+	conf.nb_rx_queues = 1;
+	conf.nb_tx_queues = 1;
+	assert(netdev->ops->configure(netdev, &conf) == 0);
+
+	memset(&rx_conf, 0, sizeof(rx_conf));
+	memset(&tx_conf, 0, sizeof(tx_conf));
+	assert(netdev->ops->rxq_configure(netdev, 0, 8, &rx_conf) == 0);
+	assert(netdev->ops->txq_configure(netdev, 0, 8, &tx_conf) == 0);
+	assert(netdev->ops->dev_start(netdev) == 0);
+
+	rx_ring = g_adapter.rx_rings[0];
+	rxq = &netdev->rx_queues[0];
+
+	assert(ena_rx_refill(rx_ring, 2, mock_rx_undersized_alloc_cb, rxq,
+			     &refilled) == 2);
+	slot_virt = (uint8_t *)(uintptr_t)rxq->bounce_phys;
+	memset(slot_virt, 0xAA, 40);
+	mock_ena_hw_emulate_rx(&g_hw, rx_ring, 1, 40, 0,
+			       ENA_ETH_IO_RX_CDESC_BASE_FIRST_MASK);
+	slot_virt = (uint8_t *)(uintptr_t)rxq->bounce_phys + ENA_RX_BUF_SIZE;
+	memset(slot_virt, 0xBB, 40);
+	mock_ena_hw_emulate_rx(&g_hw, rx_ring, 1, 40, 0,
+			       ENA_ETH_IO_RX_CDESC_BASE_FIRST_MASK);
+	/* Clear FIRST/LAST on the second completion so it stays a middle
+	 * fragment of the incomplete frame. */
+	{
+		struct ena_eth_io_rx_cdesc_base *cdescs =
+		    (struct ena_eth_io_rx_cdesc_base *)rx_ring->cq_virt;
+		uint32_t st = ena_le32_to_cpu(cdescs[1].status);
+
+		st &= ~(ENA_ETH_IO_RX_CDESC_BASE_FIRST_MASK |
+			ENA_ETH_IO_RX_CDESC_BASE_LAST_MASK);
+		cdescs[1].status = ena_cpu_to_le32(st);
+	}
+
+	rx_buf = NULL;
+	assert(netdev->ops->rxq_recv(netdev, 0, &rx_buf) == 0);
+	assert(rxq->chain_head != NULL);
+	assert(rxq->chain_head->next != NULL);
+
+	rx_ring->drop_netbuf_cb = test_rxq_drop_record;
+	rx_ring->drop_netbuf_arg = rxq;
+	g_refill_drop_count = 0;
+
+	assert(netdev->ops->dev_stop(netdev) == 0);
+	assert(g_refill_drop_count == 2);
+	assert(rxq->chain_head == NULL);
+	assert(rxq->chain_tail == NULL);
+
+	free_remaining_tracked_netbufs();
+	teardown_test_adapter(&g_adapter);
+	ena_netdev_free(netdev);
+}
+
+/*
+ * Verify host burst RX defers the CQ doorbell across a batch and still
+ * rings it when got == 0 because of a partial chain or a dropped frame.
+ * [Ticket 682da5b6c6]
+ */
+static void test_netdev_rx_burst_doorbell_and_edge_cases(void)
+{
+	struct uk_netdev *netdev;
+	struct uk_netdev_conf conf;
+	struct uk_netdev_rxqueue_conf rx_conf;
+	struct uk_netdev_txqueue_conf tx_conf;
+	struct ena_ring *rx_ring;
+	struct uk_netdev_rx_queue *rxq;
+	struct uk_netbuf *pkts[4];
+	unsigned int refilled;
+	unsigned int got;
+	uint8_t *slot_virt;
+
+	assert(setup_test_adapter(&g_hw, &g_adapter) == 0);
+	netdev = ena_netdev_alloc(&g_adapter);
+	assert(netdev != NULL);
+
+	memset(&conf, 0, sizeof(conf));
+	conf.nb_rx_queues = 1;
+	conf.nb_tx_queues = 1;
+	assert(netdev->ops->configure(netdev, &conf) == 0);
+
+	memset(&rx_conf, 0, sizeof(rx_conf));
+	memset(&tx_conf, 0, sizeof(tx_conf));
+	assert(netdev->ops->rxq_configure(netdev, 0, 8, &rx_conf) == 0);
+	assert(netdev->ops->txq_configure(netdev, 0, 8, &tx_conf) == 0);
+	assert(netdev->ops->dev_start(netdev) == 0);
+
+	rx_ring = g_adapter.rx_rings[0];
+	rxq = &netdev->rx_queues[0];
+
+	/* Case 1: normal batch of 3 frames. */
+	assert(ena_rx_refill(rx_ring, 3, mock_rx_standard_alloc_cb, rxq,
+			     &refilled) == 3);
+	for (unsigned int i = 0; i < 3; i++) {
+		slot_virt = (uint8_t *)(uintptr_t)rxq->bounce_phys +
+			    (size_t)i * ENA_RX_BUF_SIZE;
+		memset(slot_virt, (int)(0x10 + i), 64);
+	}
+	ena_reg_write32(rx_ring->cq_db, 0xDEADu);
+	mock_ena_hw_emulate_rx(&g_hw, rx_ring, 3, 64, 0, 0);
+
+	got = ena_netdev_rxq_recv_burst(netdev, 0, pkts, 4);
+	assert(got == 3);
+	assert(ena_reg_read32(rx_ring->cq_db) == rx_ring->cq_head);
+	for (unsigned int i = 0; i < 3; i++) {
+		assert(pkts[i]->len == 64);
+		assert(((uint8_t *)pkts[i]->data)[0] == (uint8_t)(0x10 + i));
+		untrack_and_free_netbuf(pkts[i]);
+	}
+
+	/* Case 2: partial multi-descriptor chain returns 0 but still rings CQ.
+	 */
+	assert(ena_rx_refill(rx_ring, 2, mock_rx_standard_alloc_cb, rxq,
+			     &refilled) == 2);
+	ena_reg_write32(rx_ring->cq_db, 0xDEADu);
+	mock_ena_hw_emulate_rx(&g_hw, rx_ring, 1, 40, 0,
+			       ENA_ETH_IO_RX_CDESC_BASE_FIRST_MASK);
+
+	got = ena_netdev_rxq_recv_burst(netdev, 0, pkts, 4);
+	assert(got == 0);
+	assert(rxq->chain_head != NULL);
+	assert(ena_reg_read32(rx_ring->cq_db) == rx_ring->cq_head);
+
+	mock_ena_hw_emulate_rx(&g_hw, rx_ring, 1, 50, 0,
+			       ENA_ETH_IO_RX_CDESC_BASE_LAST_MASK);
+	got = ena_netdev_rxq_recv_burst(netdev, 0, pkts, 4);
+	assert(got == 1);
+	assert(pkts[0]->next != NULL);
+	untrack_and_free_netbuf(pkts[0]->next);
+	untrack_and_free_netbuf(pkts[0]);
+
+	/* Case 3: netdev-layer drop returns 0 but still rings CQ. */
+	assert(ena_rx_refill(rx_ring, 1, mock_rx_undersized_alloc_cb, rxq,
+			     &refilled) == 1);
+	ena_reg_write32(rx_ring->cq_db, 0xDEADu);
+	mock_ena_hw_emulate_rx(&g_hw, rx_ring, 1, 100, 0, 0);
+
+	got = ena_netdev_rxq_recv_burst(netdev, 0, pkts, 4);
+	assert(got == 0);
+	assert(rx_ring->rx_dropped == 1);
+	assert(ena_reg_read32(rx_ring->cq_db) == rx_ring->cq_head);
+
+	assert(netdev->ops->dev_stop(netdev) == 0);
+	free_remaining_tracked_netbufs();
+	teardown_test_adapter(&g_adapter);
+	ena_netdev_free(netdev);
+}
+
+/*
+ * Verify host burst TX rings the doorbell once for standard rings,
+ * stops at the first rejected packet, and handles LLQ rings without
+ * an extra trailing doorbell. [Ticket 682da5b6c6]
+ */
+static void test_netdev_tx_burst_standard_and_llq(void)
+{
+	struct uk_netdev *netdev;
+	struct uk_netdev_conf conf;
+	struct uk_netdev_rxqueue_conf rx_conf;
+	struct uk_netdev_txqueue_conf tx_conf;
+	struct ena_ring *tx_ring;
+	struct uk_netbuf nbs[3];
+	struct uk_netbuf extra;
+	struct uk_netbuf *pkts[3];
+	uint8_t frame_buf[3][128];
+	uint8_t bar2_mem[4096];
+	unsigned int sent;
+
+	assert(setup_test_adapter(&g_hw, &g_adapter) == 0);
+	netdev = ena_netdev_alloc(&g_adapter);
+	assert(netdev != NULL);
+
+	memset(&conf, 0, sizeof(conf));
+	conf.nb_rx_queues = 1;
+	conf.nb_tx_queues = 1;
+	assert(netdev->ops->configure(netdev, &conf) == 0);
+
+	memset(&rx_conf, 0, sizeof(rx_conf));
+	memset(&tx_conf, 0, sizeof(tx_conf));
+	assert(netdev->ops->rxq_configure(netdev, 0, 8, &rx_conf) == 0);
+	assert(netdev->ops->txq_configure(netdev, 0, 8, &tx_conf) == 0);
+	assert(netdev->ops->dev_start(netdev) == 0);
+
+	tx_ring = g_adapter.tx_rings[0];
+	memset(frame_buf, 0x55, sizeof(frame_buf));
+	memset(nbs, 0, sizeof(nbs));
+	memset(&extra, 0, sizeof(extra));
+
+	for (unsigned int i = 0; i < 3; i++) {
+		nbs[i].data = frame_buf[i];
+		nbs[i].len = 64;
+		nbs[i].buflen = sizeof(frame_buf[i]);
+		nbs[i].phys_addr = 0x50000000ULL + (uint64_t)i * 0x1000;
+		pkts[i] = &nbs[i];
+	}
+
+	/* Standard host-memory TX burst. */
+	sent = ena_netdev_txq_xmit_burst(netdev, 0, pkts, 3);
+	assert(sent == 3);
+	assert(ena_reg_read32(tx_ring->sq_db) == tx_ring->sq_tail);
+
+	/* Stop-on-error prefix: third frame is a chained GSO packet. */
+	nbs[2].flags = UK_NETBUF_F_GSO_TCPV4;
+	nbs[2].next = &extra;
+	sent = ena_netdev_txq_xmit_burst(netdev, 0, pkts, 3);
+	assert(sent == 2);
+	assert(tx_ring->tx_dropped == 1);
+	assert(ena_reg_read32(tx_ring->sq_db) == tx_ring->sq_tail);
+
+	/* LLQ TX burst: each push rings its own doorbell and writes BAR2. */
+	memset(bar2_mem, 0, sizeof(bar2_mem));
+	nbs[2].flags = 0;
+	nbs[2].next = NULL;
+	tx_ring->is_llq = true;
+	tx_ring->push_buf_virt = bar2_mem;
+	tx_ring->llq_entry_size = 128;
+	tx_ring->llq_header_len = 96;
+
+	{
+		uint16_t llq_slot =
+		    (uint16_t)(tx_ring->sq_tail & (tx_ring->sq_depth - 1));
+		uint16_t llq_slot2 = (uint16_t)((tx_ring->sq_tail + 1) &
+						(tx_ring->sq_depth - 1));
+
+		sent = ena_netdev_txq_xmit_burst(netdev, 0, pkts, 2);
+		assert(sent == 2);
+		assert(ena_reg_read32(tx_ring->sq_db) == tx_ring->sq_tail);
+		assert(((struct ena_eth_io_tx_desc *)(bar2_mem +
+						      (size_t)llq_slot * 128))
+			   ->len_ctrl != 0);
+		assert(((struct ena_eth_io_tx_desc *)(bar2_mem +
+						      (size_t)llq_slot2 * 128))
+			   ->len_ctrl != 0);
+	}
+
+	tx_ring->is_llq = false;
+	tx_ring->push_buf_virt = NULL;
+
+	assert(netdev->ops->dev_stop(netdev) == 0);
+	teardown_test_adapter(&g_adapter);
+	ena_netdev_free(netdev);
+}
+
 int main(void)
 {
 	printf("========================================\n");
@@ -1953,9 +2216,12 @@ int main(void)
 	RUN_TEST(test_netdev_rx_burst_refill_and_state_dump);
 	RUN_TEST(test_netdev_rx_more_flag);
 	RUN_TEST(test_netdev_reconfigure_queue_count);
+	RUN_TEST(test_netdev_rx_stop_frees_partial_chain);
+	RUN_TEST(test_netdev_rx_burst_doorbell_and_edge_cases);
+	RUN_TEST(test_netdev_tx_burst_standard_and_llq);
 
 	printf("========================================\n");
-	printf("ALL PHASE 7 NETDEV TESTS PASSED (26/26) \n");
+	printf("ALL PHASE 7 NETDEV TESTS PASSED (29/29) \n");
 	printf("========================================\n");
 	return 0;
 }

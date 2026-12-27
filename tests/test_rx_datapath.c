@@ -547,6 +547,72 @@ static void test_rx_oversized_drop_clears_inflight(void)
 	printf("[PASS] test_rx_oversized_drop_clears_inflight passed\n");
 }
 
+/*
+ * Verify deferred RX polling does not ring the CQ doorbell until
+ * ena_rx_cq_doorbell() is called, and that ring-layer drops still
+ * publish the CQ head. [Ticket 682da5b6c6]
+ */
+static void test_rx_poll_nokick_and_cq_doorbell(void)
+{
+	struct mock_ena_hw hw;
+	struct ena_adapter adapter;
+	struct ena_ring *ring = NULL;
+	struct ena_rx_pkt pkts[4];
+	struct ena_eth_io_rx_cdesc_base *cdescs;
+	unsigned int dropped = 0;
+	uint16_t req_id = 0;
+	int dummy_nb = 0;
+
+	printf("[TEST] Running test_rx_poll_nokick_and_cq_doorbell...\n");
+
+	assert(setup_adapter(&hw, &adapter) == 0);
+	assert(ena_ring_alloc(&adapter, 0, ENA_RING_TYPE_RX, 8, 8, &ring) == 0);
+	assert(ena_ring_create_hw(ring, 0) == 0);
+
+	for (int i = 0; i < 3; i++)
+		assert(ena_rx_submit_one(ring, &dummy_nb,
+					 0x200000ULL + (uint64_t)i * 0x1000,
+					 1024, &req_id) == 0);
+
+	mock_ena_hw_emulate_rx(&hw, ring, 3, 256, 0, 0);
+	ena_reg_write32(ring->cq_db, 0xDEADu);
+
+	assert(ena_rx_poll_nokick(ring, pkts, 2, NULL) == 2);
+	assert(ring->cq_head == 2);
+	assert(ena_reg_read32(ring->cq_db) == 0xDEADu);
+
+	assert(ena_rx_poll_nokick(ring, pkts, 2, NULL) == 1);
+	assert(ring->cq_head == 3);
+	assert(ena_reg_read32(ring->cq_db) == 0xDEADu);
+
+	ena_rx_cq_doorbell(ring);
+	assert(ena_reg_read32(ring->cq_db) == 3);
+
+	/* A ring-layer drop advances cq_head with rcvd == 0.
+	 * ena_rx_poll() must still publish the updated CQ head. */
+	assert(ena_rx_submit_one(ring, &dummy_nb, 0x210000ULL, 1024, &req_id) ==
+	       0);
+	cdescs = (struct ena_eth_io_rx_cdesc_base *)ring->cq_virt;
+	memset(&cdescs[3], 0, sizeof(cdescs[3]));
+	cdescs[3].status = ena_cpu_to_le32(ENA_ETH_IO_RX_CDESC_BASE_PHASE_MASK |
+					   ENA_ETH_IO_RX_CDESC_BASE_FIRST_MASK |
+					   ENA_ETH_IO_RX_CDESC_BASE_LAST_MASK);
+	cdescs[3].length = ena_cpu_to_le16(2048);
+	cdescs[3].req_id = ena_cpu_to_le16(req_id);
+
+	ena_reg_write32(ring->cq_db, 0xDEADu);
+	assert(ena_rx_poll(ring, pkts, 4, &dropped) == 0);
+	assert(dropped == 1);
+	assert(ring->cq_head == 4);
+	assert(ena_reg_read32(ring->cq_db) == 4);
+
+	assert(ena_ring_destroy_hw(ring) == 0);
+	ena_ring_free(ring);
+	ena_admin_fini(&adapter);
+
+	printf("[PASS] test_rx_poll_nokick_and_cq_doorbell passed\n");
+}
+
 int main(void)
 {
 	printf("========================================\n");
@@ -564,9 +630,10 @@ int main(void)
 	test_rx_poll_reports_buffer_offset();
 	test_rx_invalid_args();
 	test_rx_oversized_drop_clears_inflight();
+	test_rx_poll_nokick_and_cq_doorbell();
 
 	printf("========================================\n");
-	printf("ALL PHASE 6 RX TESTS PASSED (11/11)       \n");
+	printf("ALL PHASE 6 RX TESTS PASSED (12/12)       \n");
 	printf("========================================\n");
 	return 0;
 }

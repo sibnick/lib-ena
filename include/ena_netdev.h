@@ -312,6 +312,14 @@ bool ena_netdev_link_get(struct uk_netdev *dev);
  */
 int ena_netdev_link_state_get(struct uk_netdev *dev);
 
+unsigned int ena_netdev_rxq_recv_burst(struct uk_netdev *dev, uint16_t queue_id,
+				       struct uk_netbuf *pkts[],
+				       unsigned int n);
+
+unsigned int ena_netdev_txq_xmit_burst(struct uk_netdev *dev, uint16_t queue_id,
+				       struct uk_netbuf *pkts[],
+				       unsigned int n);
+
 #endif /* !__Unikraft__ */
 
 /**
