@@ -4,6 +4,41 @@ This file records what each release of `lib-ena` contains. Release names are
 tags in this repository and follow semantic versioning. Each entry lists what
 the release adds, the limits a user must know, and how to verify a checkout.
 
+## Unreleased
+
+### Added
+
+- **PCI ECAM discovery and BAR assignment.** Added `CONFIG_LIBENA_PCI_ECAM`
+  (`src/ena_pci_ecam.c`) for `ACPI MCFG` discovery and
+  `CONFIG_LIBENA_PCI_BAR_ASSIGN` (`src/ena_pci_bar.c`) for unset BARs on Nitro
+  v4 and newer UEFI boots.
+- **Burst datapath and RX interrupt hooks.** Added `ena_netdev_rx_burst()` and
+  `ena_netdev_tx_burst()`, plus NAPI-style RX interrupt enable and disable ops.
+- **Configuration options.** Added `CONFIG_LIBENA_MSIX_LCPU_LIST` and
+  `CONFIG_LIBENA_HOST_INFO_LINUX_IDENTITY`.
+- **Samples and host tests.** Added TFB HTTP and response-queue support in
+  `samples/httpreply-mc`. Added host binaries `test_tfb_http`, `test_respq`,
+  `test_ecam`, and `test_bar_assign`, plus Python unit tests in
+  `tests/test_probe_llq_support.py`.
+
+### Changed
+
+- `CONFIG_LIBENA_LLQ` now defaults to `n`.
+- Removed unused `-Ireference` from `Makefile` and ran Python unit tests with
+  `python3 -B`.
+- Updated `.github/workflows/ci.yaml` multi-core job to fetch the pinned
+  `feature/ena-gcp-common` fork commits.
+
+### Fixed
+
+- Reallocated ring pointer arrays when netdev queue counts change (`809f3f30c2`).
+- Rejected inline admin requests larger than 60 bytes (`fb845b7639`).
+- Cleared `req_in_flight` when dropping oversized RX completions (`42192dd31f`).
+- Fixed burst RX/TX doorbell edge cases and added host burst tests (`682da5b6c6`).
+- Copied AENQ entries before doorbell and stopped polling after teardown (`22ecf0e72e`).
+- Bounded PCI capability walks and hardened MSI-X diagnostics (`28c118f957`).
+- Freed partial RX fragment chains in `ena_netdev_stop()` (`77ba332003`).
+
 ## 0.1.0 - 2026-10-11
 
 First public release of `lib-ena`, a native AWS Elastic Network Adapter (ENA)

@@ -13,14 +13,13 @@ enforces it.
 ## 1. Running the suite
 
 ```bash
-make clean && make test    # build and run all 14 binaries
+make clean && make test    # build and run all 18 binaries and the Python unit tests
 make sanitize              # the same tests under ASan and UBSan at -O0
 ./build/test_admin         # one binary on its own
 ```
 
 The tests compile with `-std=c99 -Wall -Wextra -Werror -pedantic`. They include
-`-Iinclude -Ireference -Itests`. The build does not need `-Ireference`; the
-driver's own headers in `include/` are used.
+`-Iinclude -Itests`. The `Makefile` does not pass `-Ireference`.
 
 The host job in `.github/workflows/ci.yaml` runs four gates in this order:
 `make format-check`, `make license-check`, `make test`, `make sanitize`. A pull
@@ -31,7 +30,7 @@ request must pass all four.
 ## 2. What each binary covers
 
 `make test` builds and runs these programs. The Makefile defines each one at
-lines 8 to 21 and builds it with the rules at lines 75 to 135.
+lines 8 to 25 and builds it with the rules at lines 84 to 175.
 
 | Binary | Source file | Covers |
 | :-- | :-- | :-- |
@@ -50,9 +49,13 @@ lines 8 to 21 and builds it with the rules at lines 75 to 135.
 | `test_rss_skew` | `tests/test_rss_skew.c` | Simulation of an RSS queue split, from ticket `ca72834ec7` |
 | `test_tx_guard` | `tests/test_tx_guard.c` | Micro-benchmark of the cost of the TX cross-CPU guard |
 | `test_tfb_http` | `tests/test_tfb_http.c` | The TFB endpoint parser and response builders shared with `samples/httpreply-mc`. `--serve PORT` answers the same code on 127.0.0.1 for `samples/httpreply-mc/scripts/tfb_validate.sh`, because QEMU has no ENA device |
+| `test_respq` | `tests/test_respq.c` | Bounded response queue and fixed node pool for `samples/httpreply-mc`, including threaded flow control and response order |
+| `test_ecam` | `tests/test_ecam.c` | ECAM config path: mocked RSDP, XSDT, MCFG, EFI configuration table, and ECAM window scan |
+| `test_bar_assign` | `tests/test_bar_assign.c` | Driver-side BAR assignment over ECAM: sizing, aperture choice, bridge windows, readback check, and pass-through |
+| `tests/test_probe_llq_support.py` | Python `unittest` | Preflight checks, evidence layout, and cleanup paths for the EC2 LLQ fleet probe script (13 tests) |
 
 Most binaries print a banner per case and a summary line such as
-`ALL PHASE 7 NETDEV TESTS PASSED (25/25)`. Some older binaries print only
+`ALL PHASE 7 NETDEV TESTS PASSED (29/29)`. Some older binaries print only
 `[TEST]` and `[PASS]` lines. A run is good when every binary exits 0 and the
 `test` target stops with no error.
 
@@ -115,7 +118,7 @@ are compiled only for host builds:
 
 Each binary links only the driver files it exercises. The Makefile defines the
 sets as `ENA_SRCS`, `ENA_SRCS_P2` through `ENA_SRCS_P9`, and `ENA_SRCS_ALL` at
-lines 23 to 36.
+lines 27 to 40.
 
 Two rules:
 
@@ -132,7 +135,7 @@ Two rules:
 
 1. Create `tests/test_<area>.c`. Start with the BSD-3-Clause header from
    `docs/conventions.md` section 3.
-2. Add a `TESTn = $(BUILD)/test_<area>` line near Makefile lines 8 to 21.
+2. Add a `TESTn = $(BUILD)/test_<area>` line near Makefile lines 8 to 25.
 3. Add a build rule that compiles your file, `tests/mock_pci.c`, and the chosen
    link set. Add `-pthread` if the test uses threads.
 4. Add the new variable to the prerequisites and the recipe of the `test`

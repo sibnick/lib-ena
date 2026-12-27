@@ -2,7 +2,7 @@
 # Standalone build & test harness for Unikraft ENA driver
 
 CC ?= gcc
-CFLAGS ?= -std=c99 -O2 -Wall -Wextra -Werror -pedantic -Iinclude -Ireference -Itests -D_POSIX_C_SOURCE=200809L
+CFLAGS ?= -std=c99 -O2 -Wall -Wextra -Werror -pedantic -Iinclude -Itests -D_POSIX_C_SOURCE=200809L
 
 BUILD = build
 TEST1 = $(BUILD)/test_runner
@@ -79,7 +79,7 @@ test: $(TEST1) $(TEST2) $(TEST3) $(TEST4) $(TEST5) $(TEST6) $(TEST7) $(TEST8) $(
 	./$(TEST16)
 	./$(TEST17)
 	./$(TEST18)
-	python3 -m unittest discover -s tests -p test_probe_llq_support.py
+	python3 -B -m unittest discover -s tests -p test_probe_llq_support.py
 
 $(TEST1): tests/test_pci_scaffold.c tests/mock_pci.c tests/mock_pci.h $(ENA_SRCS) $(ENA_HDRS)
 	@mkdir -p $(BUILD)
