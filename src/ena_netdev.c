@@ -104,28 +104,36 @@ static uint16_t ena_netdev_clamp_desc_count(uint16_t nb_desc,
 	return nb_desc;
 }
 
-/* Allocate ring pointer arrays in adapter */
+static void ena_netdev_cleanup_adapter_rings(struct ena_adapter *adapter);
+
+/* Allocate ring pointer arrays in adapter. Reallocate and clean up old
+ * rings when configure() runs again so queue counts never exceed array
+ * bounds. [Ticket 809f3f30c2] */
 static int ena_netdev_alloc_ring_arrays(struct ena_adapter *adapter,
 					uint16_t nb_rx_queues,
 					uint16_t nb_tx_queues)
 {
-	if (!adapter)
+	struct ena_ring **rx_rings;
+	struct ena_ring **tx_rings;
+
+	if (!adapter || nb_rx_queues == 0 || nb_tx_queues == 0)
 		return -EINVAL;
 
-	if (!adapter->rx_rings) {
-		adapter->rx_rings =
-		    calloc(nb_rx_queues, sizeof(struct ena_ring *));
-		if (!adapter->rx_rings)
-			return -ENOMEM;
-	}
-	adapter->num_rx_rings = nb_rx_queues;
+	rx_rings = calloc(nb_rx_queues, sizeof(struct ena_ring *));
+	if (!rx_rings)
+		return -ENOMEM;
 
-	if (!adapter->tx_rings) {
-		adapter->tx_rings =
-		    calloc(nb_tx_queues, sizeof(struct ena_ring *));
-		if (!adapter->tx_rings)
-			return -ENOMEM;
+	tx_rings = calloc(nb_tx_queues, sizeof(struct ena_ring *));
+	if (!tx_rings) {
+		free(rx_rings);
+		return -ENOMEM;
 	}
+
+	ena_netdev_cleanup_adapter_rings(adapter);
+
+	adapter->rx_rings = rx_rings;
+	adapter->num_rx_rings = nb_rx_queues;
+	adapter->tx_rings = tx_rings;
 	adapter->num_tx_rings = nb_tx_queues;
 
 	return 0;
@@ -806,8 +814,21 @@ static int ena_netdev_configure(struct uk_netdev *dev,
 	    conf->nb_tx_queues > ENA_NETDEV_MAX_QUEUES)
 		return -EINVAL;
 
-	return ena_netdev_alloc_ring_arrays(adapter, conf->nb_rx_queues,
-					    conf->nb_tx_queues);
+	int ret = ena_netdev_alloc_ring_arrays(adapter, conf->nb_rx_queues,
+					       conf->nb_tx_queues);
+	if (ret)
+		return ret;
+
+	/* Release stale bounce state and ring pointers from prior configure().
+	 * [Ticket 809f3f30c2] */
+	for (uint16_t q = 0; q < ENA_NETDEV_MAX_QUEUES; q++) {
+		ena_netdev_free_rxq_bounce(&edev->rx_queues[q]);
+		ena_netdev_free_txq_bounce(&edev->tx_queues[q]);
+		edev->rx_queues[q].ring = NULL;
+		edev->tx_queues[q].ring = NULL;
+	}
+
+	return 0;
 }
 
 static struct uk_netdev_rx_queue *
@@ -1697,6 +1718,15 @@ static int ena_netdev_configure(struct uk_netdev *dev,
 					       conf->nb_tx_queues);
 	if (ret)
 		return ret;
+
+	/* Release stale bounce state and ring pointers from prior configure().
+	 * [Ticket 809f3f30c2] */
+	for (uint16_t q = 0; q < ENA_NETDEV_MAX_QUEUES; q++) {
+		ena_netdev_free_rxq_bounce(&dev->rx_queues[q]);
+		ena_netdev_free_txq_bounce(&dev->tx_queues[q]);
+		dev->rx_queues[q].ring = NULL;
+		dev->tx_queues[q].ring = NULL;
+	}
 
 	dev->nb_rx_queues = conf->nb_rx_queues;
 	dev->nb_tx_queues = conf->nb_tx_queues;

@@ -104,10 +104,6 @@ static int setup_test_adapter_caps(struct mock_ena_hw *hw,
 	if (ret)
 		return ret;
 
-	adapter->rx_rings =
-	    test_calloc(adapter->max_rx_queues, sizeof(struct ena_ring *));
-	adapter->tx_rings =
-	    test_calloc(adapter->max_tx_queues, sizeof(struct ena_ring *));
 	return 0;
 }
 
@@ -121,19 +117,25 @@ static int setup_test_adapter(struct mock_ena_hw *hw,
 static void teardown_test_adapter(struct ena_adapter *adapter)
 {
 	if (adapter->rx_rings) {
-		for (uint16_t i = 0; i < adapter->max_rx_queues; i++)
+		uint16_t count = adapter->num_rx_rings ? adapter->num_rx_rings
+						       : adapter->max_rx_queues;
+		for (uint16_t i = 0; i < count; i++)
 			if (adapter->rx_rings[i])
 				ena_ring_free(adapter->rx_rings[i]);
-		test_free(adapter->rx_rings);
+		free(adapter->rx_rings);
 		adapter->rx_rings = NULL;
+		adapter->num_rx_rings = 0;
 	}
 
 	if (adapter->tx_rings) {
-		for (uint16_t i = 0; i < adapter->max_tx_queues; i++)
+		uint16_t count = adapter->num_tx_rings ? adapter->num_tx_rings
+						       : adapter->max_tx_queues;
+		for (uint16_t i = 0; i < count; i++)
 			if (adapter->tx_rings[i])
 				ena_ring_free(adapter->tx_rings[i]);
-		test_free(adapter->tx_rings);
+		free(adapter->tx_rings);
 		adapter->tx_rings = NULL;
+		adapter->num_tx_rings = 0;
 	}
 
 	ena_admin_fini(adapter);

@@ -1384,6 +1384,44 @@ static void test_admin_full_64b_entry_payload(void)
 	printf("[PASS] test_admin_full_64b_entry_payload passed\n");
 }
 
+/* Inline admin requests must not exceed 60 bytes. Values from 61 to 63
+ * would write past the 64-byte AQ entry. [Ticket fb845b7639] */
+static void test_admin_reject_invalid_inline_req_len(void)
+{
+	struct mock_ena_hw hw;
+	struct ena_adapter adapter;
+	uint8_t buf[65];
+	size_t bad_lens[] = {61, 62, 63, 65};
+
+	printf("[TEST] Running test_admin_reject_invalid_inline_req_len...\n");
+
+	mock_ena_hw_init(&hw);
+	ena_admin_set_db_hook(mock_ena_hw_aq_doorbell_hook, &hw);
+	ena_device_init_scaffold(&adapter, hw.bar0, sizeof(hw.bar0));
+	assert(ena_admin_init(&adapter, 8, 8, 8) == 0);
+
+	memset(buf, 0, sizeof(buf));
+	for (size_t i = 0; i < sizeof(bad_lens) / sizeof(bad_lens[0]); i++) {
+		int ret =
+		    ena_admin_exec_cmd(&adapter, ENA_ADMIN_GET_FEATURE, buf,
+				       bad_lens[i], NULL, 0, NULL, 100);
+		assert(ret == -EINVAL);
+	}
+	assert(adapter.aq_tail == 0);
+	assert(adapter.next_command_id == 1);
+
+	/* Exact 60-byte inline request must still succeed. */
+	buf[12] = 0x1;
+	buf[13] = ENA_ADMIN_DEVICE_ATTRIBUTES;
+	assert(ena_admin_exec_cmd(&adapter, ENA_ADMIN_GET_FEATURE, buf,
+				  ENA_ADMIN_AQ_INLINE_DATA_SIZE, NULL, 0, NULL,
+				  100) == 0);
+	assert(adapter.aq_tail == 1);
+
+	ena_admin_fini(&adapter);
+	printf("[PASS] test_admin_reject_invalid_inline_req_len passed\n");
+}
+
 int main(void)
 {
 	printf("========================================\n");
@@ -1415,6 +1453,7 @@ int main(void)
 	test_admin_aq_phase_wrap();
 	test_admin_error_state_rejection();
 	test_admin_full_64b_entry_payload();
+	test_admin_reject_invalid_inline_req_len();
 	printf("========================================\n");
 	printf("ALL PHASE 2 ADMIN TESTS PASSED\n");
 	printf("========================================\n");

@@ -260,6 +260,10 @@ int ena_rx_poll_core(struct ena_ring *ring, struct ena_rx_pkt *pkts,
 				"capacity %u",
 				pkt_len, rx_buf->data_len);
 			ring->rx_dropped++;
+			/* Clear the in-flight flag so a duplicate completion
+			 * for this req_id is rejected before reuse.
+			 * [Ticket 42192dd31f] */
+			ring->req_in_flight[req_id] = 0;
 			/* Report the drop to the caller. The netdev layer
 			 * keeps a partial frame, and this completion was
 			 * one of its descriptors. [Ticket 664f7a0ec4] */

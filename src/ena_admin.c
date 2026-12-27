@@ -484,8 +484,13 @@ static int ena_admin_exec_locked(struct ena_adapter *adapter, uint8_t opcode,
 	struct ena_admin_acq_entry *acq;
 	uint8_t flags = 0;
 
-	if (req && req_len > sizeof(struct ena_admin_aq_entry)) {
-		ena_err("exec_cmd: request too large (%zu)", req_len);
+	/* Inline requests copy after the 4-byte common descriptor (max 60
+	 * bytes). Full entries must be exactly 64 bytes. Reject 61..63 and
+	 * anything above 64 so the copy never writes past the entry.
+	 * [Ticket fb845b7639] */
+	if (req && req_len > ENA_ADMIN_AQ_INLINE_DATA_SIZE &&
+	    req_len != sizeof(struct ena_admin_aq_entry)) {
+		ena_err("exec_cmd: invalid request size (%zu)", req_len);
 		return -EINVAL;
 	}
 
