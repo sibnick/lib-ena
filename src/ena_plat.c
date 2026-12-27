@@ -313,6 +313,9 @@ static void msix_cfg_dump(const struct pci_address *addr)
 	}
 }
 
+/* PCI config space 0x40..0xFF holds at most 48 aligned capabilities. */
+#define ENA_PLAT_PCI_MAX_CAPS 48u
+
 /*
  * Probe the device MSI-X capability and report the number of
  * vectors it exposes (message control count + 1). A count of
@@ -322,6 +325,7 @@ int ena_plat_msix_probe(void *pci_dev, uint32_t *num_vectors)
 {
 	const struct pci_address *addr = (const struct pci_address *)pci_dev;
 	uint32_t cap;
+	unsigned int hops = 0;
 
 	if (!num_vectors)
 		return -EINVAL;
@@ -332,7 +336,7 @@ int ena_plat_msix_probe(void *pci_dev, uint32_t *num_vectors)
 
 	/* Walk the PCI capability list for the MSI-X capability. */
 	cap = plat_pci_cfg_read(addr, 0x34) & 0xFCu;
-	while (cap) {
+	while (cap >= 0x40u && hops < ENA_PLAT_PCI_MAX_CAPS) {
 		/*
 		 * One read gets the whole header. The low byte is
 		 * the id, the next byte is the next pointer, and
@@ -340,7 +344,7 @@ int ena_plat_msix_probe(void *pci_dev, uint32_t *num_vectors)
 		 */
 		uint32_t dw = plat_pci_cfg_read(addr, cap);
 		uint32_t cap_id = dw & 0xFFu;
-		uint32_t next = (dw >> 8) & 0xFFu;
+		uint32_t next = (dw >> 8) & 0xFCu;
 		uint32_t msg_ctrl = (dw >> 16) & 0xFFFFu;
 
 		if (cap_id == ENA_PLAT_PCI_CAP_ID_MSIX) {
@@ -360,6 +364,7 @@ int ena_plat_msix_probe(void *pci_dev, uint32_t *num_vectors)
 		}
 
 		cap = next;
+		hops++;
 	}
 
 	ena_info("msix: no MSI-X capability found");
@@ -418,13 +423,14 @@ static int msix_find(const struct pci_address *addr, struct ena_msix_loc *loc)
 {
 	uint32_t cap;
 	uint64_t bar_base;
+	unsigned int hops = 0;
 
 	memset(loc, 0, sizeof(*loc));
 	loc->pci_dev = addr;
 
 	/* Walk the PCI capability list for the MSI-X capability. */
 	cap = plat_pci_cfg_read(addr, 0x34) & 0xFCu;
-	while (cap) {
+	while (cap >= 0x40u && hops < ENA_PLAT_PCI_MAX_CAPS) {
 		/*
 		 * One read gets the header. Byte 0 is the id, byte 1
 		 * is the next pointer, and the high word is the message
@@ -433,7 +439,7 @@ static int msix_find(const struct pci_address *addr, struct ena_msix_loc *loc)
 		 */
 		uint32_t dw = plat_pci_cfg_read(addr, cap);
 		uint32_t cap_id = dw & 0xFFu;
-		uint32_t next = (dw >> 8) & 0xFFu;
+		uint32_t next = (dw >> 8) & 0xFCu;
 		uint32_t msg_ctrl = (dw >> 16) & 0xFFFFu;
 
 		if (cap_id == ENA_PLAT_PCI_CAP_ID_MSIX) {
@@ -522,6 +528,7 @@ static int msix_find(const struct pci_address *addr, struct ena_msix_loc *loc)
 		}
 
 		cap = next;
+		hops++;
 	}
 
 	return -ENODEV;
@@ -680,6 +687,10 @@ err_free:
 	}
 	ena_plat_unmap_mmio(s_msix.loc.map);
 	s_msix.loc.map = NULL;
+	if (s_msix.loc.pba_map) {
+		ena_plat_unmap_mmio(s_msix.loc.pba_map);
+		s_msix.loc.pba_map = NULL;
+	}
 	return ret;
 }
 
@@ -689,13 +700,11 @@ err_free:
  */
 void ena_plat_msix_disarm(void)
 {
-	volatile uint32_t *pba;
 	uint32_t i;
 
 	if (!s_msix.armed)
 		return;
 
-	pba = (volatile uint32_t *)s_msix.loc.pba;
 	for (i = 0; i < s_msix.nvec; i++) {
 		uk_intctlr_irq_unregister(s_msix.irqs[i], msix_tramp);
 		uk_intctlr_msix_free(s_msix.irqs[i]);
@@ -754,16 +763,19 @@ void ena_plat_msix_diag(uint32_t *msgctl, uint32_t *t1_addr, uint32_t *t1_data,
 	uint32_t base;
 	uint32_t dw;
 
+	if (!msgctl || !t1_addr || !t1_data || !t1_ctrl || !pba0 || !irr ||
+	    !isr)
+		return;
+
+	*msgctl = 0;
+	*t1_addr = 0;
+	*t1_data = 0;
+	*t1_ctrl = 0;
+	*pba0 = 0;
 	*irr = 0;
 	*isr = 0;
-	if (!s_msix.armed) {
-		*msgctl = 0;
-		*t1_addr = 0;
-		*t1_data = 0;
-		*t1_ctrl = 0;
-		*pba0 = 0;
+	if (!s_msix.armed)
 		return;
-	}
 
 	base = s_msix.loc.msgctl_off & ~3u;
 	dw = plat_pci_cfg_read(s_msix.loc.pci_dev, base);
@@ -771,17 +783,23 @@ void ena_plat_msix_diag(uint32_t *msgctl, uint32_t *t1_addr, uint32_t *t1_data,
 
 	table = (volatile uint32_t *)s_msix.loc.table;
 	pba = (volatile uint32_t *)s_msix.loc.pba;
-	*t1_addr = table[4 * 1 + 0];
-	*t1_data = table[4 * 1 + 2];
-	*t1_ctrl = table[4 * 1 + 3];
-	*pba0 = pba[0];
+	if (table && s_msix.nvec > 1 && s_msix.loc.count > 1) {
+		*t1_addr = table[4 * 1 + 0];
+		*t1_data = table[4 * 1 + 2];
+		*t1_ctrl = table[4 * 1 + 3];
+	}
+	if (pba)
+		*pba0 = pba[0];
 
-	/*
-	 * LAPIC IRR/ISR bit for the vector in the table entry.
-	 * Vector 0x35 is in the 32..63 range: IRR word at 0x210,
-	 * ISR word at 0x110, bit (vector - 32).
-	 */
-	{
+		/*
+		 * LAPIC IRR/ISR bit for the vector in the table entry.
+		 * Vector 0x35 is in the 32..63 range: IRR word at 0x210,
+		 * ISR word at 0x110, bit (vector - 32).
+		 * Skip the raw physical address read when paging is active.
+		 * [Ticket 28c118f957]
+		 */
+#if defined(__x86_64__) && !(defined(CONFIG_LIBUKPAGING) && CONFIG_LIBUKPAGING)
+	if (s_msix.nvec > 1 && s_msix.loc.count > 1) {
 		volatile uint32_t *lapic = (volatile uint32_t *)0xfee00000UL;
 		uint32_t vec = *t1_data & 0xFFu;
 
@@ -790,6 +808,7 @@ void ena_plat_msix_diag(uint32_t *msgctl, uint32_t *t1_addr, uint32_t *t1_data,
 			*isr = lapic[0x110 / 4] & (1u << (vec - 32));
 		}
 	}
+#endif
 }
 
 #else /* !CONFIG_LIBENA_MSIX */

@@ -811,14 +811,18 @@ int ena_admin_aenq_poll(struct ena_adapter *adapter, unsigned int max_events)
 	int dispatched = 0;
 	struct ena_admin_aenq_entry *entry;
 
-	if (!adapter || !adapter->aenq_base)
+	if (!adapter || !adapter->aenq_base || adapter->aenq_depth == 0)
 		return -EINVAL;
-
-	aenq_mask = adapter->aenq_depth - 1;
 
 	while ((unsigned int)dispatched < max_events) {
 		volatile const uint8_t *flags_ptr;
+		struct ena_admin_aenq_entry ev;
+		void *aenq_base_before;
 
+		if (!adapter->aenq_base || adapter->aenq_depth == 0)
+			break;
+
+		aenq_mask = adapter->aenq_depth - 1;
 		idx = adapter->aenq_head & aenq_mask;
 		entry = (struct ena_admin_aenq_entry *)adapter->aenq_base + idx;
 		flags_ptr =
@@ -829,6 +833,11 @@ int ena_admin_aenq_poll(struct ena_adapter *adapter, unsigned int max_events)
 			break;
 
 		ena_rmb();
+
+		/* Copy the entry before ringing the doorbell so the device
+		 * cannot reuse the slot while the handler reads it.
+		 * [Ticket 22ecf0e72e] */
+		ev = *entry;
 
 		/* Advance the head and flip the phase on wrap. */
 		adapter->aenq_head++;
@@ -841,14 +850,22 @@ int ena_admin_aenq_poll(struct ena_adapter *adapter, unsigned int max_events)
 				adapter->aenq_head);
 		ena_mb();
 
+		aenq_base_before = adapter->aenq_base;
+
 		/* Dispatch to the handler (if one is registered). */
 		if (adapter->aenq_handler)
 			adapter->aenq_handler(adapter->aenq_handler_arg,
-					      entry->aenq_common_desc.group,
-					      entry->aenq_common_desc.syndrome,
-					      entry);
+					      ev.aenq_common_desc.group,
+					      ev.aenq_common_desc.syndrome,
+					      &ev);
 
 		dispatched++;
+
+		/* Stop polling if the handler tore down or replaced the AENQ.
+		 * [Ticket 22ecf0e72e] */
+		if (!adapter->aenq_base || adapter->aenq_depth == 0 ||
+		    adapter->aenq_base != aenq_base_before)
+			break;
 	}
 
 	return dispatched;

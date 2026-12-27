@@ -198,6 +198,7 @@ int ena_rx_poll_core(struct ena_ring *ring, struct ena_rx_pkt *pkts,
 	struct ena_rx_buffer *rx_buf;
 	unsigned int rcvd = 0;
 	unsigned int dropped = 0;
+	uint16_t cq_before;
 	uint16_t req_id;
 	uint16_t pkt_len;
 	uint8_t phase;
@@ -216,6 +217,7 @@ int ena_rx_poll_core(struct ena_ring *ring, struct ena_rx_pkt *pkts,
 		return 0;
 
 	ena_ring_lock(ring);
+	cq_before = ring->cq_head;
 
 	cdesc_ring = (const struct ena_eth_io_rx_cdesc_base *)ring->cq_virt;
 
@@ -343,7 +345,7 @@ int ena_rx_poll_core(struct ena_ring *ring, struct ena_rx_pkt *pkts,
 		rcvd++;
 	}
 
-	if (rcvd > 0 && cq_kick && ring->cq_db)
+	if (ring->cq_head != cq_before && cq_kick && ring->cq_db)
 		ena_reg_write32(ring->cq_db, ring->cq_head);
 
 	ena_ring_unlock(ring);

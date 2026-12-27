@@ -1422,6 +1422,120 @@ static void test_admin_reject_invalid_inline_req_len(void)
 	printf("[PASS] test_admin_reject_invalid_inline_req_len passed\n");
 }
 
+struct aenq_copy_ctx {
+	struct ena_adapter *adapter;
+	struct ena_admin_aenq_entry *slot_ptr;
+	uint32_t db_at_dispatch;
+	uint16_t group;
+	uint16_t syndrome;
+	uint16_t group_after_clobber;
+	uint32_t calls;
+	int ptr_is_copy;
+};
+
+static int test_aenq_copy_handler(void *arg, uint16_t group, uint16_t syndrome,
+				  const struct ena_admin_aenq_entry *entry)
+{
+	struct aenq_copy_ctx *ctx = (struct aenq_copy_ctx *)arg;
+
+	ctx->calls++;
+	ctx->group = group;
+	ctx->syndrome = syndrome;
+	ctx->ptr_is_copy = (entry != ctx->slot_ptr);
+	ctx->db_at_dispatch =
+	    ena_reg_read32(ctx->adapter->bar0_base + ENA_REGS_AENQ_HEAD_DB_OFF);
+	memset(ctx->slot_ptr, 0xFF, sizeof(*ctx->slot_ptr));
+	ctx->group_after_clobber = entry->aenq_common_desc.group;
+	return 0;
+}
+
+/* ena_admin_aenq_poll() must copy the entry before ringing the doorbell
+ * and dispatching the handler. [Ticket 22ecf0e72e] */
+static void test_aenq_poll_copies_entry_before_dispatch(void)
+{
+	struct mock_ena_hw hw;
+	struct ena_adapter adapter;
+	struct aenq_copy_ctx ctx;
+
+	printf(
+	    "[TEST] Running test_aenq_poll_copies_entry_before_dispatch...\n");
+
+	mock_ena_hw_init(&hw);
+	ena_admin_set_db_hook(mock_ena_hw_aq_doorbell_hook, &hw);
+	ena_device_init_scaffold(&adapter, hw.bar0, sizeof(hw.bar0));
+	assert(ena_admin_init(&adapter, 8, 8, 8) == 0);
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.adapter = &adapter;
+	ctx.slot_ptr = (struct ena_admin_aenq_entry *)adapter.aenq_base;
+	assert(ena_admin_aenq_register(&adapter, test_aenq_copy_handler,
+				       &ctx) == 0);
+
+	mock_ena_hw_inject_aenq(&hw, ENA_ADMIN_LINK_CHANGE, 42);
+	assert(ena_admin_aenq_poll(&adapter, 4) == 1);
+	assert(ctx.calls == 1);
+	assert(ctx.ptr_is_copy == 1);
+	assert(ctx.db_at_dispatch == 9);
+	assert(ctx.group == ENA_ADMIN_LINK_CHANGE);
+	assert(ctx.syndrome == 42);
+	assert(ctx.group_after_clobber == ENA_ADMIN_LINK_CHANGE);
+
+	ena_admin_fini(&adapter);
+	printf("[PASS] test_aenq_poll_copies_entry_before_dispatch passed\n");
+}
+
+struct aenq_teardown_ctx {
+	struct ena_adapter *adapter;
+	uint32_t calls;
+};
+
+static int test_aenq_teardown_handler(void *arg, uint16_t group,
+				      uint16_t syndrome,
+				      const struct ena_admin_aenq_entry *entry)
+{
+	struct aenq_teardown_ctx *ctx = (struct aenq_teardown_ctx *)arg;
+
+	(void)group;
+	(void)syndrome;
+	(void)entry;
+	ctx->calls++;
+	ena_admin_fini(ctx->adapter);
+	return 0;
+}
+
+/* If an AENQ handler tears down the admin queues (for example after a
+ * failed reset), ena_admin_aenq_poll() must stop immediately.
+ * [Ticket 22ecf0e72e] */
+static void test_aenq_poll_stops_when_handler_tears_down_aenq(void)
+{
+	struct mock_ena_hw hw;
+	struct ena_adapter adapter;
+	struct aenq_teardown_ctx ctx;
+
+	printf("[TEST] Running "
+	       "test_aenq_poll_stops_when_handler_tears_down_aenq...\n");
+
+	mock_ena_hw_init(&hw);
+	ena_admin_set_db_hook(mock_ena_hw_aq_doorbell_hook, &hw);
+	ena_device_init_scaffold(&adapter, hw.bar0, sizeof(hw.bar0));
+	assert(ena_admin_init(&adapter, 8, 8, 8) == 0);
+
+	memset(&ctx, 0, sizeof(ctx));
+	ctx.adapter = &adapter;
+	assert(ena_admin_aenq_register(&adapter, test_aenq_teardown_handler,
+				       &ctx) == 0);
+
+	mock_ena_hw_inject_aenq(&hw, ENA_ADMIN_FATAL_ERROR, 1);
+	mock_ena_hw_inject_aenq(&hw, ENA_ADMIN_WARNING, 2);
+
+	assert(ena_admin_aenq_poll(&adapter, 4) == 1);
+	assert(ctx.calls == 1);
+	assert(adapter.aenq_base == NULL);
+
+	printf("[PASS] test_aenq_poll_stops_when_handler_tears_down_aenq "
+	       "passed\n");
+}
+
 int main(void)
 {
 	printf("========================================\n");
@@ -1454,6 +1568,8 @@ int main(void)
 	test_admin_error_state_rejection();
 	test_admin_full_64b_entry_payload();
 	test_admin_reject_invalid_inline_req_len();
+	test_aenq_poll_copies_entry_before_dispatch();
+	test_aenq_poll_stops_when_handler_tears_down_aenq();
 	printf("========================================\n");
 	printf("ALL PHASE 2 ADMIN TESTS PASSED\n");
 	printf("========================================\n");
