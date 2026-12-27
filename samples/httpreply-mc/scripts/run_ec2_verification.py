@@ -18,6 +18,7 @@ import argparse
 import json
 import time
 import base64
+import gzip
 import hashlib
 import struct
 import subprocess
@@ -786,7 +787,9 @@ def launch_smoke_client_instance():
     print(f"Step 5 (smoke): Launching check client ({SMOKE_CLIENT_TYPE})...")
     print("==================================================")
     validator_path = Path(__file__).resolve().parent / "tfb_validate.sh"
-    validator_src = validator_path.read_text()
+    validator_b64 = base64.b64encode(
+        gzip.compress(validator_path.read_bytes())
+    ).decode("ascii")
     wait_for_ip_free(CLIENT_PRIVATE_IP)
     user_data = f"""#!/bin/bash
 set -e
@@ -834,9 +837,9 @@ for ep in plaintext json; do
     echo "BODY_${{ep}} $(cat /root/${{ep}}_body.txt)"
 done
 
-cat > /root/tfb_validate.sh <<'TFB_VALIDATE_EOF'
-{validator_src}
-TFB_VALIDATE_EOF
+base64 -d <<'TFB_VALIDATE_B64_EOF' | gunzip > /root/tfb_validate.sh
+{validator_b64}
+TFB_VALIDATE_B64_EOF
 echo "TFB_VALIDATE_START $(date)"
 set +e
 bash /root/tfb_validate.sh {TARGET_PRIVATE_IP} 8080
