@@ -271,8 +271,8 @@ static uint32_t plat_pci_cfg_read(const struct pci_address *addr, uint32_t reg)
 	return ena_pci_conf_read32(addr->bus, addr->devid, addr->function, reg);
 }
 
-static void plat_pci_cfg_write(const struct pci_address *addr, uint32_t reg,
-			       uint32_t val)
+static void __attribute__((unused))
+plat_pci_cfg_write(const struct pci_address *addr, uint32_t reg, uint32_t val)
 {
 	ena_pci_conf_write32(addr->bus, addr->devid, addr->function, reg, val);
 }

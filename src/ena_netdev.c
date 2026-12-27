@@ -549,7 +549,8 @@ static void ena_netdev_clear_rx_chains(struct uk_netdev_rx_queue *rxqs,
  * host-memory submission path is used. */
 static int ena_netdev_tx_xmit_one(struct ena_ring *ring,
 				  const struct ena_tx_pkt *tx_pkt,
-				  const void *hdr_data, uint16_t *out_req_id)
+				  const void *hdr_data __attribute__((unused)),
+				  uint16_t *out_req_id, int kick)
 {
 #if !defined(__Unikraft__) || defined(CONFIG_LIBENA_LLQ)
 	/* The LLQ push path sends no TSO metadata descriptor.
@@ -573,7 +574,7 @@ static int ena_netdev_tx_xmit_one(struct ena_ring *ring,
 	{
 		int ret = ena_tx_submit(ring, tx_pkt, out_req_id);
 
-		if (ret == 0)
+		if (ret == 0 && kick)
 			ena_tx_doorbell(ring);
 		return ret;
 	}
@@ -1094,35 +1095,31 @@ static inline void ena_netdev_rx_refill_helper(struct ena_ring *ring,
 		ring->rx_refill_err++;
 }
 
-int ena_netdev_rx_one(struct uk_netdev *dev, struct uk_netdev_rx_queue *queue,
-		      struct uk_netbuf **pkt)
+/* Per-frame receive body shared by the single-packet and the burst path.
+ * inline_kicks=1 keeps today's behavior exactly: every poll rings the CQ
+ * doorbell and every return point replenishes the ring. inline_kicks=0
+ * defers both: the burst caller drains many frames, then rings the CQ
+ * doorbell once and replenishes once, replacing two posted MMIO writes per
+ * frame with two per batch. [Ticket b2eb2eeba8] */
+static struct uk_netbuf *ena_netdev_rx_body(struct uk_netdev_rx_queue *queue,
+					    int inline_kicks)
 {
-	struct ena_uk_device *edev = to_enadevice(dev);
 	struct ena_rx_pkt rx_pkt;
 	struct ena_ring *ring;
 	int ret;
 
-	if (!queue || !queue->ring || !pkt)
-		return -EINVAL;
-
-	/* Only queue 0 drains asynchronous events. */
-	if (queue->queue_id == 0)
-		ena_netdev_drain_aenq(&edev->adapter);
-
-	/* Reap TX completions for this queue only. Draining another
-	 * core's TX CQ frees that core's netbufs on this core's
-	 * per-core heap and corrupts the allocator. */
-	ena_netdev_poll_tx_completions_queue(&edev->adapter, queue->queue_id);
+	if (!queue || !queue->ring)
+		return NULL;
 
 	ring = queue->ring;
-
-	/* Replenish depleted descriptors before polling. */
-	ena_netdev_rx_refill_helper(ring, queue);
 
 	while (1) {
 		unsigned int dropped_count = 0;
 
-		ret = ena_rx_poll(ring, &rx_pkt, 1, &dropped_count);
+		ret =
+		    inline_kicks
+			? ena_rx_poll(ring, &rx_pkt, 1, &dropped_count)
+			: ena_rx_poll_nokick(ring, &rx_pkt, 1, &dropped_count);
 		if (dropped_count > 0) {
 			/* The ring layer dropped a completion, so this
 			 * poll never saw that fragment. A chain that
@@ -1131,13 +1128,15 @@ int ena_netdev_rx_one(struct uk_netdev *dev, struct uk_netdev_rx_queue *queue,
 			ena_netdev_rxq_drop_chain(queue);
 		}
 		if (ret <= 0) {
-			ena_netdev_rx_refill_helper(ring, queue);
-			return 0;
+			if (inline_kicks)
+				ena_netdev_rx_refill_helper(ring, queue);
+			return NULL;
 		}
 
 		if (!rx_pkt.netbuf) {
-			ena_netdev_rx_refill_helper(ring, queue);
-			return 0;
+			if (inline_kicks)
+				ena_netdev_rx_refill_helper(ring, queue);
+			return NULL;
 		}
 
 		struct uk_netbuf *nb = (struct uk_netbuf *)rx_pkt.netbuf;
@@ -1204,12 +1203,14 @@ int ena_netdev_rx_one(struct uk_netdev *dev, struct uk_netdev_rx_queue *queue,
 			/* A drop ends the frame. Free the fragments that
 			 * are already chained and clear the chain. */
 			ena_netdev_rxq_drop_chain(queue);
-			ena_netdev_rx_refill_helper(ring, queue);
-			return 0;
+			if (inline_kicks)
+				ena_netdev_rx_refill_helper(ring, queue);
+			return NULL;
 		}
 
 		/* Replenish consumed descriptors. */
-		ena_netdev_rx_refill_helper(ring, queue);
+		if (inline_kicks)
+			ena_netdev_rx_refill_helper(ring, queue);
 
 #if CONFIG_LIBUKALLOCBBUDDY_FREELIST_SANITY
 		ena_rx_check_canary(nb, queue->queue_id);
@@ -1223,24 +1224,105 @@ int ena_netdev_rx_one(struct uk_netdev *dev, struct uk_netdev_rx_queue *queue,
 				queue->chain_tail = nb;
 				continue;
 			}
-			*pkt = nb;
-			return ena_netdev_rx_status(ring);
+			return nb;
 		} else {
 			queue->chain_tail->next = nb;
 			queue->chain_tail = nb;
 			if (rx_pkt.last) {
-				*pkt = queue->chain_head;
+				struct uk_netbuf *head = queue->chain_head;
+
 				queue->chain_head = NULL;
 				queue->chain_tail = NULL;
-				return ena_netdev_rx_status(ring);
+				return head;
 			}
 			continue;
 		}
 	}
 }
 
-int ena_netdev_tx_one(struct uk_netdev *dev __attribute__((unused)),
-		      struct uk_netdev_tx_queue *queue, struct uk_netbuf *pkt)
+/*
+ * Single-packet receive. Drain async events, reap this queue's TX
+ * completions, replenish, then deliver one frame.
+ */
+int ena_netdev_rx_one(struct uk_netdev *dev, struct uk_netdev_rx_queue *queue,
+		      struct uk_netbuf **pkt)
+{
+	struct ena_uk_device *edev = to_enadevice(dev);
+	struct uk_netbuf *nb;
+
+	if (!queue || !queue->ring || !pkt)
+		return -EINVAL;
+
+	/* Only queue 0 drains asynchronous events. */
+	if (queue->queue_id == 0)
+		ena_netdev_drain_aenq(&edev->adapter);
+
+	/* Reap TX completions for this queue only. Draining another
+	 * core's TX CQ frees that core's netbufs on this core's
+	 * per-core heap and corrupts the allocator. */
+	ena_netdev_poll_tx_completions_queue(&edev->adapter, queue->queue_id);
+
+	/* Replenish depleted descriptors before polling. */
+	ena_netdev_rx_refill_helper(queue->ring, queue);
+
+	nb = ena_netdev_rx_body(queue, 1);
+	if (!nb)
+		return 0;
+	*pkt = nb;
+	return ena_netdev_rx_status(queue->ring);
+}
+
+/*
+ * Native burst receive: drain up to n completed frames from one queue,
+ * deferring the CQ doorbell and the refill doorbell to one write each for
+ * the whole batch (the single-packet path pays both per frame). Frame
+ * reassembly, bounce copies, offset adjustment and drop handling run in
+ * the shared per-frame body. Multi-descriptor frames in flight across the
+ * batch boundary keep their chain state in the queue, exactly as across
+ * single-packet calls. [Ticket b2eb2eeba8]
+ */
+unsigned int ena_netdev_rx_burst(struct uk_netdev *dev,
+				 struct uk_netdev_rx_queue *queue,
+				 struct uk_netbuf *pkts[], unsigned int n)
+{
+	struct ena_uk_device *edev = to_enadevice(dev);
+	struct uk_netbuf *nb;
+	unsigned int got = 0;
+
+	if (!queue || !queue->ring || !pkts || n == 0)
+		return 0;
+
+	if (queue->queue_id == 0)
+		ena_netdev_drain_aenq(&edev->adapter);
+	ena_netdev_poll_tx_completions_queue(&edev->adapter, queue->queue_id);
+
+	/* Replenish before polling, as the single-packet path does. */
+	ena_netdev_rx_refill_helper(queue->ring, queue);
+
+	while (got < n) {
+		nb = ena_netdev_rx_body(queue, 0);
+		if (!nb)
+			break;
+		pkts[got++] = nb;
+	}
+
+	/* Publish the consumed completions once for the whole batch. */
+	if (got > 0)
+		ena_rx_cq_doorbell(queue->ring);
+
+	/* Replenish what the batch consumed: one submission doorbell. */
+	ena_netdev_rx_refill_helper(queue->ring, queue);
+	return got;
+}
+
+/* Per-frame submit body shared by the single-packet and the burst path, so
+ * the two can never drift apart on validation, bounce handling, GSO
+ * classification or the completion bookkeeping. kick=1 rings the SQ
+ * doorbell for this frame (single-packet path, unchanged behavior); kick=0
+ * only publishes the descriptors and leaves the doorbell to the caller.
+ * [Ticket b2eb2eeba8] */
+static int ena_netdev_tx_body(struct uk_netdev_tx_queue *queue,
+			      struct uk_netbuf *pkt, int kick)
 {
 	struct ena_tx_pkt tx_pkt;
 	struct ena_ring *ring;
@@ -1263,11 +1345,6 @@ int ena_netdev_tx_one(struct uk_netdev *dev __attribute__((unused)),
 		ring->tx_dropped++;
 		return -EINVAL;
 	}
-
-	/* Reap completions. Each completion reclaims its own bounce slot
-	 * through ring->tx_complete_cb, so no map scan runs here.
-	 * [Ticket 292e049bf4] */
-	ena_tx_poll_completions(ring, 32, NULL);
 
 	/* Check for bounce stall if pool is exhausted */
 	if (queue->bounce_free_count == 0 && queue->nb_desc > 0) {
@@ -1338,7 +1415,7 @@ int ena_netdev_tx_one(struct uk_netdev *dev __attribute__((unused)),
 			? (const void *)((uint8_t *)queue->bounce_buf +
 					 ((size_t)slot * ENA_TX_BOUNCE_SIZE))
 			: (const void *)pkt->data,
-		    &req_id);
+		    &req_id, kick);
 	}
 	if (ret == 0) {
 		if (used_bounce) {
@@ -1363,6 +1440,63 @@ int ena_netdev_tx_one(struct uk_netdev *dev __attribute__((unused)),
 	}
 
 	return ret;
+}
+
+/*
+ * Single-packet transmit. Reap completions, then submit one frame with its
+ * own doorbell. [Ticket 292e049bf4]
+ */
+int ena_netdev_tx_one(struct uk_netdev *dev __attribute__((unused)),
+		      struct uk_netdev_tx_queue *queue, struct uk_netbuf *pkt)
+{
+	struct ena_ring *ring;
+
+	if (!queue || !queue->ring)
+		return -EINVAL;
+	ring = queue->ring;
+
+	/* Reap completions. Each completion reclaims its own bounce slot
+	 * through ring->tx_complete_cb, so no map scan runs here.
+	 * [Ticket 292e049bf4] */
+	ena_tx_poll_completions(ring, 32, NULL);
+
+	return ena_netdev_tx_body(queue, pkt, 1);
+}
+
+/*
+ * Native burst transmit: reap completions once, publish every frame of the
+ * batch into the submission queue, then ring the SQ doorbell once for the
+ * whole batch. On real ENA hardware the doorbell is a posted MMIO write to
+ * the device, so one write per batch instead of one per frame removes that
+ * cost from every frame but the last. The per-frame work (reap aside) is
+ * byte-for-byte the single-packet body, so semantics cannot drift.
+ * Stop rule per the burst API contract: the accepted prefix is owned by
+ * the driver; on a full ring, an exhausted bounce pool or a rejected frame
+ * the loop stops and the remaining tail stays with the caller.
+ * [Ticket b2eb2eeba8]
+ */
+unsigned int ena_netdev_tx_burst(struct uk_netdev *dev __attribute__((unused)),
+				 struct uk_netdev_tx_queue *queue,
+				 struct uk_netbuf *pkts[], unsigned int n)
+{
+	struct ena_ring *ring;
+	unsigned int i;
+	int st;
+
+	if (!queue || !queue->ring || !pkts || n == 0)
+		return 0;
+	ring = queue->ring;
+
+	ena_tx_poll_completions(ring, 32, NULL);
+
+	for (i = 0; i < n; ++i) {
+		st = ena_netdev_tx_body(queue, pkts[i], 0);
+		if (st < 0 || !(st & UK_NETDEV_STATUS_SUCCESS))
+			break;
+	}
+	if (i > 0)
+		ena_tx_doorbell(ring);
+	return i;
 }
 
 /*
@@ -1424,7 +1558,8 @@ static inline int ena_rx_ring_has_pending(const struct ena_ring *ring)
 		return 0;
 	cdesc_ring = (const struct ena_eth_io_rx_cdesc_base *)ring->cq_virt;
 	cdesc = &cdesc_ring[ring->cq_head & (ring->cq_depth - 1)];
-	status_val = ena_le32_to_cpu(*(volatile const uint32_t *)&cdesc->status);
+	status_val =
+	    ena_le32_to_cpu(*(volatile const uint32_t *)&cdesc->status);
 	phase = (uint8_t)((status_val & ENA_ETH_IO_RX_CDESC_BASE_PHASE_MASK) >>
 			  ENA_ETH_IO_RX_CDESC_BASE_PHASE_SHIFT);
 	return (phase == ring->cq_phase) ? 1 : 0;
@@ -2087,7 +2222,7 @@ static int ena_netdev_txq_xmit(struct uk_netdev *dev, uint16_t queue_id,
 			? (const void *)((uint8_t *)txq->bounce_buf +
 					 ((size_t)slot * ENA_TX_BOUNCE_SIZE))
 			: (const void *)pkt->data,
-		    &req_id);
+		    &req_id, 1);
 	}
 	if (ret == 0) {
 		if (used_bounce) {

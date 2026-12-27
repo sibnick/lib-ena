@@ -109,6 +109,16 @@ int ena_netdev_rx_one(struct uk_netdev *dev, struct uk_netdev_rx_queue *queue,
 int ena_netdev_tx_one(struct uk_netdev *dev, struct uk_netdev_tx_queue *queue,
 		      struct uk_netbuf *pkt);
 
+/* Native burst RX/TX entry points, registered as the optional uk_netdev
+ * burst hooks. [Ticket b2eb2eeba8] */
+unsigned int ena_netdev_tx_burst(struct uk_netdev *dev,
+				 struct uk_netdev_tx_queue *queue,
+				 struct uk_netbuf *pkts[], unsigned int n);
+
+unsigned int ena_netdev_rx_burst(struct uk_netdev *dev,
+				 struct uk_netdev_rx_queue *queue,
+				 struct uk_netbuf *pkts[], unsigned int n);
+
 /**
  * Get the current link state from the AENQ LINK_CHANGE events.
  *

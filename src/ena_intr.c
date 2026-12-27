@@ -39,11 +39,12 @@ static void msix_on_fire(void *arg, uint32_t vector_id)
 	 */
 	if (!adapter->irq_vectors[vector_id].is_admin) {
 		if (adapter->irq_vectors[vector_id].napi_mode) {
-			/* Hardware auto-masked on delivery; leave masked while polling
-			 * and notify uk_netdev RX event callback to wake waiter. */
+			/* Hardware auto-masked on delivery; leave masked while
+			 * polling and notify uk_netdev RX event callback to
+			 * wake waiter. */
 			adapter->irq_vectors[vector_id].masked = true;
-			ena_netdev_notify_rx_event(adapter,
-						   adapter->irq_vectors[vector_id].queue_id);
+			ena_netdev_notify_rx_event(
+			    adapter, adapter->irq_vectors[vector_id].queue_id);
 		} else {
 			ena_intr_unmask_vector(adapter, vector_id);
 		}
@@ -58,8 +59,8 @@ static void msix_on_fire(void *arg, uint32_t vector_id)
  * list keeps the old rule: queue q targets lcpu q % booted CPU
  * count. The driver then unmasks the capability. [Ticket 344310cd80]
  */
-static int msix_arm_device(struct ena_adapter *adapter,
-			   const struct pci_address *bdf)
+static int __attribute__((unused))
+msix_arm_device(struct ena_adapter *adapter, const struct pci_address *bdf)
 {
 	struct ena_msix_req req;
 	uint32_t nvec;
@@ -367,14 +368,16 @@ int ena_intr_unmask_rx_queue(struct ena_adapter *adapter, uint16_t qid)
 	uint16_t num_rx;
 	uint32_t vec_id = (uint32_t)qid + 1u;
 
-	if (!adapter || !adapter->irq_vectors || vec_id >= adapter->num_irq_vectors)
+	if (!adapter || !adapter->irq_vectors ||
+	    vec_id >= adapter->num_irq_vectors)
 		return -EINVAL;
 
 	adapter->irq_vectors[vec_id].masked = false;
 	if (!adapter->bar0_base)
 		return 0;
 
-	num_rx = adapter->num_rx_rings ? adapter->num_rx_rings : adapter->max_rx_queues;
+	num_rx = adapter->num_rx_rings ? adapter->num_rx_rings
+				       : adapter->max_rx_queues;
 	if (adapter->rx_rings && qid < num_rx && adapter->rx_rings[qid] &&
 	    adapter->rx_rings[qid]->cq_unmask_db_offset != 0) {
 		ena_reg_write32(adapter->bar0_base +
