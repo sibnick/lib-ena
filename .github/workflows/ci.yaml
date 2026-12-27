@@ -7,7 +7,7 @@ on:
 jobs:
   host:
     name: host unit tests (x86_64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout sources
         uses: actions/checkout@v4
@@ -26,7 +26,7 @@ jobs:
 
   unikraft-x86_64:
     name: unikraft build (x86_64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout sources
         uses: actions/checkout@v4
@@ -62,7 +62,7 @@ jobs:
 
   unikraft-mc-x86_64:
     name: unikraft multi-core build (x86_64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout sources
         uses: actions/checkout@v4
