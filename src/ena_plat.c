@@ -791,14 +791,14 @@ void ena_plat_msix_diag(uint32_t *msgctl, uint32_t *t1_addr, uint32_t *t1_data,
 	if (pba)
 		*pba0 = pba[0];
 
-		/*
-		 * LAPIC IRR/ISR bit for the vector in the table entry.
-		 * Vector 0x35 is in the 32..63 range: IRR word at 0x210,
-		 * ISR word at 0x110, bit (vector - 32).
-		 * Skip the raw physical address read when paging is active.
-		 * [Ticket 28c118f957]
-		 */
 #if defined(__x86_64__) && !(defined(CONFIG_LIBUKPAGING) && CONFIG_LIBUKPAGING)
+	/*
+	 * LAPIC IRR/ISR bit for the vector in the table entry.
+	 * Vector 0x35 is in the 32..63 range: IRR word at 0x210,
+	 * ISR word at 0x110, bit (vector - 32).
+	 * Skip the raw physical address read when paging is active.
+	 * [Ticket 28c118f957]
+	 */
 	if (s_msix.nvec > 1 && s_msix.loc.count > 1) {
 		volatile uint32_t *lapic = (volatile uint32_t *)0xfee00000UL;
 		uint32_t vec = *t1_data & 0xFFu;

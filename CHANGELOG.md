@@ -8,10 +8,10 @@ the release adds, the limits a user must know, and how to verify a checkout.
 
 ### Added
 
-- **PCI ECAM discovery and BAR assignment.** Added `CONFIG_LIBENA_PCI_ECAM`
-  (`src/ena_pci_ecam.c`) for `ACPI MCFG` discovery and
+- **PCI ECAM discovery and BAR assignment (experimental).** Added
+  `CONFIG_LIBENA_PCI_ECAM` (`src/ena_pci_ecam.c`) for `ACPI MCFG` discovery and
   `CONFIG_LIBENA_PCI_BAR_ASSIGN` (`src/ena_pci_bar.c`) for unset BARs on Nitro
-  v4 and newer UEFI boots.
+  v4 and newer UEFI boots. Hardware bring-up on `c7a` is still open.
 - **Burst datapath and RX interrupt hooks.** Added `ena_netdev_rx_burst()` and
   `ena_netdev_tx_burst()`, plus NAPI-style RX interrupt enable and disable ops.
 - **Configuration options.** Added `CONFIG_LIBENA_MSIX_LCPU_LIST` and

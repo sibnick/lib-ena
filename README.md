@@ -25,13 +25,13 @@ The ENA driver provides high-performance networking for Unikraft unikernels runn
 The driver supports x86_64 AWS EC2 instance types equipped with ENA hardware:
 
 - **General Purpose**: `t3`, `m5`, `m6i`, `m6a`, `m7i`, `m7a`
-- **Compute Optimized**: `c5`, `c6i`, `c6a`, `c7a`, `c7i`
+- **Compute Optimized**: `c5`, `c6i`, `c6a`, `c7i`
 - **Memory Optimized**: `r5`, `r6i`, `r6a`, `r7i`
 
-On x86_64 Nitro v4 and newer UEFI boots, the driver discovers the device via
-ECAM (`ACPI MCFG`) and assigns unset BARs when needed. Legacy port I/O
-(`0xCF8`/`0xCFC`) stays as the fallback path. ARM64 (Graviton) instances are
-not supported yet.
+Experimental x86_64 ECAM (`ACPI MCFG`) discovery and BAR assignment exist for
+Nitro v4 and newer UEFI boots, with legacy port I/O (`0xCF8`/`0xCFC`) as the
+fallback path. Hardware bring-up on `c7a` is still open (admin timeout after
+BAR assignment). ARM64 (Graviton) instances are not supported yet.
 
 ## Kconfig Configuration Options
 
