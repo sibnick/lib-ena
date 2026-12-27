@@ -487,6 +487,66 @@ static void test_rx_poll_reports_buffer_offset(void)
 	printf("[PASS] test_rx_poll_reports_buffer_offset passed\n");
 }
 
+/*
+ * Dropping an oversized RX completion must clear req_in_flight so a
+ * duplicate completion for the same req_id is rejected before reuse.
+ * [Ticket 42192dd31f]
+ */
+static void test_rx_oversized_drop_clears_inflight(void)
+{
+	struct mock_ena_hw hw;
+	struct ena_adapter adapter;
+	struct ena_ring *ring = NULL;
+	struct ena_rx_pkt pkts[4];
+	struct ena_eth_io_rx_cdesc_base *cdescs;
+	unsigned int dropped = 0;
+	uint16_t req_id = 0;
+	int dummy_nb = 0;
+
+	printf("[TEST] Running test_rx_oversized_drop_clears_inflight...\n");
+
+	assert(setup_adapter(&hw, &adapter) == 0);
+	assert(ena_ring_alloc(&adapter, 0, ENA_RING_TYPE_RX, 8, 8, &ring) == 0);
+	assert(ena_ring_create_hw(ring, 0) == 0);
+
+	assert(ena_rx_submit_one(ring, &dummy_nb, 0x200000ULL, 1024, &req_id) ==
+	       0);
+	assert(ring->req_in_flight[req_id] == 1);
+
+	cdescs = (struct ena_eth_io_rx_cdesc_base *)ring->cq_virt;
+	memset(&cdescs[0], 0, sizeof(cdescs[0]));
+	cdescs[0].status = ena_cpu_to_le32(ENA_ETH_IO_RX_CDESC_BASE_PHASE_MASK |
+					   ENA_ETH_IO_RX_CDESC_BASE_FIRST_MASK |
+					   ENA_ETH_IO_RX_CDESC_BASE_LAST_MASK);
+	cdescs[0].length = ena_cpu_to_le16(2048);
+	cdescs[0].req_id = ena_cpu_to_le16(req_id);
+
+	assert(ena_rx_poll(ring, pkts, 4, &dropped) == 0);
+	assert(dropped == 1);
+	assert(ring->rx_dropped == 1);
+	assert(ring->req_in_flight[req_id] == 0);
+	assert(ring->free_req_count == 8);
+
+	/* Inject a duplicate completion for the same req_id. */
+	memset(&cdescs[1], 0, sizeof(cdescs[1]));
+	cdescs[1].status = ena_cpu_to_le32(ENA_ETH_IO_RX_CDESC_BASE_PHASE_MASK |
+					   ENA_ETH_IO_RX_CDESC_BASE_FIRST_MASK |
+					   ENA_ETH_IO_RX_CDESC_BASE_LAST_MASK);
+	cdescs[1].length = ena_cpu_to_le16(128);
+	cdescs[1].req_id = ena_cpu_to_le16(req_id);
+
+	assert(ena_rx_poll(ring, pkts, 4, &dropped) == 0);
+	assert(dropped == 0);
+	assert(ring->cq_head == 2);
+	assert(ring->rx_packets == 0);
+
+	assert(ena_ring_destroy_hw(ring) == 0);
+	ena_ring_free(ring);
+	ena_admin_fini(&adapter);
+
+	printf("[PASS] test_rx_oversized_drop_clears_inflight passed\n");
+}
+
 int main(void)
 {
 	printf("========================================\n");
@@ -503,9 +563,10 @@ int main(void)
 	test_rx_doorbell_rearm_across_wrap_and_idle();
 	test_rx_poll_reports_buffer_offset();
 	test_rx_invalid_args();
+	test_rx_oversized_drop_clears_inflight();
 
 	printf("========================================\n");
-	printf("ALL PHASE 6 RX TESTS PASSED (10/10)       \n");
+	printf("ALL PHASE 6 RX TESTS PASSED (11/11)       \n");
 	printf("========================================\n");
 	return 0;
 }

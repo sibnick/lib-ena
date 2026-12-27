@@ -178,29 +178,31 @@ static int setup_test_adapter(struct mock_ena_hw *hw,
 	if (ret)
 		return ret;
 
-	adapter->rx_rings =
-	    test_calloc(adapter->max_rx_queues, sizeof(struct ena_ring *));
-	adapter->tx_rings =
-	    test_calloc(adapter->max_tx_queues, sizeof(struct ena_ring *));
 	return 0;
 }
 
 static void teardown_test_adapter(struct ena_adapter *adapter)
 {
 	if (adapter->rx_rings) {
-		for (uint16_t i = 0; i < adapter->max_rx_queues; i++)
+		uint16_t count = adapter->num_rx_rings ? adapter->num_rx_rings
+						       : adapter->max_rx_queues;
+		for (uint16_t i = 0; i < count; i++)
 			if (adapter->rx_rings[i])
 				ena_ring_free(adapter->rx_rings[i]);
-		test_free(adapter->rx_rings);
+		free(adapter->rx_rings);
 		adapter->rx_rings = NULL;
+		adapter->num_rx_rings = 0;
 	}
 
 	if (adapter->tx_rings) {
-		for (uint16_t i = 0; i < adapter->max_tx_queues; i++)
+		uint16_t count = adapter->num_tx_rings ? adapter->num_tx_rings
+						       : adapter->max_tx_queues;
+		for (uint16_t i = 0; i < count; i++)
 			if (adapter->tx_rings[i])
 				ena_ring_free(adapter->tx_rings[i]);
-		test_free(adapter->tx_rings);
+		free(adapter->tx_rings);
 		adapter->tx_rings = NULL;
+		adapter->num_tx_rings = 0;
 	}
 
 	ena_admin_fini(adapter);
@@ -319,8 +321,6 @@ static void test_netdev_multi_queue_msix_mapping(void)
 {
 	struct uk_netdev *netdev;
 	struct uk_netdev_conf conf;
-	void *rx_arr;
-	void *tx_arr;
 
 	assert(setup_test_adapter(&g_hw, &g_adapter) == 0);
 
@@ -333,9 +333,6 @@ static void test_netdev_multi_queue_msix_mapping(void)
 
 	netdev = ena_netdev_alloc(&g_adapter);
 	assert(netdev != NULL);
-
-	rx_arr = g_adapter.rx_rings;
-	tx_arr = g_adapter.tx_rings;
 
 	memset(&conf, 0, sizeof(conf));
 	conf.nb_rx_queues = 2;
@@ -371,11 +368,6 @@ static void test_netdev_multi_queue_msix_mapping(void)
 
 	/* Restore polling mode for the remaining tests */
 	ena_plat_set_mock_msix_vectors(0);
-
-	if (rx_arr)
-		test_track_free(rx_arr);
-	if (tx_arr)
-		test_track_free(tx_arr);
 }
 
 static void test_netdev_txq_xmit(void)
@@ -977,8 +969,6 @@ static void test_netdev_free_running_teardown(void)
 {
 	struct uk_netdev *netdev;
 	struct uk_netdev_conf conf;
-	void *rx_arr;
-	void *tx_arr;
 	uint32_t sq_created;
 	uint32_t cq_created;
 
@@ -986,9 +976,6 @@ static void test_netdev_free_running_teardown(void)
 
 	netdev = ena_netdev_alloc(&g_adapter);
 	assert(netdev != NULL);
-
-	rx_arr = g_adapter.rx_rings;
-	tx_arr = g_adapter.tx_rings;
 
 	memset(&conf, 0, sizeof(conf));
 	conf.nb_rx_queues = 2;
@@ -1015,13 +1002,6 @@ static void test_netdev_free_running_teardown(void)
 	 */
 	ena_netdev_free(netdev);
 
-	/* The driver frees the ring arrays with plain free(); balance
-	 * the test allocator tracker. */
-	if (rx_arr)
-		test_track_free(rx_arr);
-	if (tx_arr)
-		test_track_free(tx_arr);
-
 	/* Every queue created at start is destroyed at stop. */
 	assert(g_hw.sq_destroyed_count == sq_created);
 	assert(g_hw.cq_destroyed_count == cq_created);
@@ -1045,16 +1025,11 @@ static void test_netdev_free_not_running(void)
 {
 	struct uk_netdev *netdev;
 	struct uk_netdev_conf conf;
-	void *rx_arr;
-	void *tx_arr;
 
 	assert(setup_test_adapter(&g_hw, &g_adapter) == 0);
 
 	netdev = ena_netdev_alloc(&g_adapter);
 	assert(netdev != NULL);
-
-	rx_arr = g_adapter.rx_rings;
-	tx_arr = g_adapter.tx_rings;
 
 	memset(&conf, 0, sizeof(conf));
 	conf.nb_rx_queues = 1;
@@ -1068,11 +1043,6 @@ static void test_netdev_free_not_running(void)
 	 * admin queues and the rings without issuing hardware destroys.
 	 */
 	ena_netdev_free(netdev);
-
-	if (rx_arr)
-		test_track_free(rx_arr);
-	if (tx_arr)
-		test_track_free(tx_arr);
 
 	assert(g_hw.sq_destroyed_count == 0);
 	assert(g_hw.cq_destroyed_count == 0);
@@ -1891,6 +1861,63 @@ static void test_netdev_rx_refill_submit_failure_reclaims(void)
 	ena_netdev_free(netdev);
 }
 
+/*
+ * Reconfiguring a stopped netdev with more queues must reallocate the
+ * ring pointer arrays and clear stale queue pointers.
+ * [Ticket 809f3f30c2]
+ */
+static void test_netdev_reconfigure_queue_count(void)
+{
+	struct uk_netdev *netdev;
+	struct uk_netdev_conf conf;
+	uint16_t q;
+
+	printf("[TEST] Running test_netdev_reconfigure_queue_count...\n");
+
+	assert(setup_test_adapter(&g_hw, &g_adapter) == 0);
+	netdev = ena_netdev_alloc(&g_adapter);
+	assert(netdev != NULL);
+
+	memset(&conf, 0, sizeof(conf));
+	conf.nb_rx_queues = 1;
+	conf.nb_tx_queues = 1;
+	assert(netdev->ops->configure(netdev, &conf) == 0);
+	assert(netdev->ops->rxq_configure(netdev, 0, 8, NULL) == 0);
+	assert(netdev->ops->txq_configure(netdev, 0, 8, NULL) == 0);
+	assert(netdev->ops->dev_start(netdev) == 0);
+	assert(netdev->ops->dev_stop(netdev) == 0);
+
+	conf.nb_rx_queues = 4;
+	conf.nb_tx_queues = 4;
+	assert(netdev->ops->configure(netdev, &conf) == 0);
+	assert(g_adapter.num_rx_rings == 4);
+	assert(g_adapter.num_tx_rings == 4);
+	assert(netdev->rx_queues[0].ring == NULL);
+	assert(netdev->tx_queues[0].ring == NULL);
+	for (q = 0; q < 4; q++) {
+		assert(netdev->ops->rxq_configure(netdev, q, 8, NULL) == 0);
+		assert(netdev->ops->txq_configure(netdev, q, 8, NULL) == 0);
+	}
+	assert(netdev->ops->dev_start(netdev) == 0);
+	assert(netdev->ops->dev_stop(netdev) == 0);
+
+	conf.nb_rx_queues = 2;
+	conf.nb_tx_queues = 2;
+	assert(netdev->ops->configure(netdev, &conf) == 0);
+	assert(g_adapter.num_rx_rings == 2);
+	assert(g_adapter.num_tx_rings == 2);
+	for (q = 0; q < 2; q++) {
+		assert(netdev->ops->rxq_configure(netdev, q, 8, NULL) == 0);
+		assert(netdev->ops->txq_configure(netdev, q, 8, NULL) == 0);
+	}
+	assert(netdev->ops->dev_start(netdev) == 0);
+	assert(netdev->ops->dev_stop(netdev) == 0);
+
+	teardown_test_adapter(&g_adapter);
+	ena_netdev_free(netdev);
+	printf("[PASS] test_netdev_reconfigure_queue_count passed\n");
+}
+
 int main(void)
 {
 	printf("========================================\n");
@@ -1925,9 +1952,10 @@ int main(void)
 	RUN_TEST(test_netdev_free_not_running);
 	RUN_TEST(test_netdev_rx_burst_refill_and_state_dump);
 	RUN_TEST(test_netdev_rx_more_flag);
+	RUN_TEST(test_netdev_reconfigure_queue_count);
 
 	printf("========================================\n");
-	printf("ALL PHASE 7 NETDEV TESTS PASSED (25/25) \n");
+	printf("ALL PHASE 7 NETDEV TESTS PASSED (26/26) \n");
 	printf("========================================\n");
 	return 0;
 }
