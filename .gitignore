@@ -13,6 +13,7 @@ samples/**/.libs/
 samples/**/.unikraft/
 samples/**/cmake-build-debug/
 *.log
+__pycache__/
 .ipynb_checkpoints/
 
 # Fossil SCM internal files and local binary
@@ -41,6 +42,8 @@ samples/**/netlog_*
 samples/**/smoke_diag_*
 samples/**/diag.txt
 samples/**/*.pcap
+samples/**/benchmark_results_*.csv
+samples/**/benchmark_results_*.json
 samples/**/benchmark_*_*.csv
 samples/**/benchmark_*_*.json
 samples/**/offsubnet_arp_check_*

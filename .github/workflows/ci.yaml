@@ -72,15 +72,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bison flex build-essential
 
-      - name: Fetch pinned Unikraft source
+      - name: Fetch pinned Unikraft fork source
         run: |
-          git clone https://github.com/unikraft/unikraft.git samples/httpreply-mc/.unikraft/unikraft
-          git -C samples/httpreply-mc/.unikraft/unikraft checkout e31b2c44effe583eb8910e713fda814b6e049213
+          git clone --branch feature/ena-gcp-common --single-branch https://github.com/sibnick/unikraft.git samples/httpreply-mc/.unikraft/unikraft
+          git -C samples/httpreply-mc/.unikraft/unikraft checkout ef33ab54f758658d6fa3aa1ea48fa9e55e968aa8
 
-      - name: Fetch pinned lib-lwip source
+      - name: Fetch pinned lib-lwip fork source
         run: |
-          git clone https://github.com/unikraft/lib-lwip.git samples/httpreply-mc/.libs/lib-lwip
-          git -C samples/httpreply-mc/.libs/lib-lwip checkout ec55ae17618feeb57c8c10109bcf5c42723e8e95
+          git clone --branch feature/ena-gcp-common --single-branch https://github.com/sibnick/lib-lwip.git samples/httpreply-mc/.libs/lib-lwip
+          git -C samples/httpreply-mc/.libs/lib-lwip checkout 28af9e88d251c11297ca5c009c50174577c2c97b
 
       - name: Apply and verify submodule patches
         run: |

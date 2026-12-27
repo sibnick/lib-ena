@@ -10,7 +10,7 @@ The ENA driver provides high-performance networking for Unikraft unikernels runn
 
 | Feature | Status | Description |
 | :--- | :--- | :--- |
-| **PCI Probe & Reset** | Supported | Device identification, MMIO BAR0 mapping, and controller lifecycle. |
+| **PCI Probe & Reset** | Supported | Device identification, ECAM (`ACPI MCFG`) discovery and BAR assignment with port-I/O fallback, MMIO BAR0 mapping, and controller lifecycle. |
 | **Admin Queue (AQ/ACQ)** | Supported | Synchronous device configuration and capability discovery. |
 | **AENQ Engine** | Supported | The driver polls the AENQ ring on every RX pass. A fatal error resets the device. A link change updates the link state. |
 | **TX / RX Rings** | Supported | Multi-queue circular descriptor rings with hardware checksum offload. |
@@ -18,29 +18,35 @@ The ENA driver provides high-performance networking for Unikraft unikernels runn
 | **RSS (Receive Side Scaling)** | Supported | Hardware Toeplitz hash on the TCP/IPv4 4-tuple steers incoming flows across per-core RX queues. The driver clamps the indirection table size to the range the device reports. |
 | **LRO / TSO** | Advertised | The netdev info advertises the `UK_NETDEV_F_LRO` and `UK_NETDEV_F_TSO4` offloads to the stack. The RX path reassembles multi-descriptor (LRO/jumbo) frames. |
 | **Interrupts / MSI-X** | Partial | The default mode is software polling. The driver allocates MSI-X vectors at probe time when the platform provides them. |
-| **Jumbo Frames** | Partial | TX supports MTU up to 9000 bytes. RX offers one 2048-byte buffer per descriptor. The driver drops received frames longer than 2048 bytes. |
+| **Jumbo Frames** | Partial | TX supports MTU up to 9000 bytes. RX allocates one 2048-byte buffer per descriptor and reassembles multi-descriptor frames. The driver drops a single descriptor longer than its buffer. |
 
 ## Supported EC2 Instance Types
 
 The driver supports x86_64 AWS EC2 instance types equipped with ENA hardware:
 
 - **General Purpose**: `t3`, `m5`, `m6i`, `m6a`, `m7i`, `m7a`
-- **Compute Optimized**: `c5`, `c6i`, `c6a`, `c7i`
+- **Compute Optimized**: `c5`, `c6i`, `c6a`, `c7a`, `c7i`
 - **Memory Optimized**: `r5`, `r6i`, `r6a`, `r7i`
 
-ARM64 (Graviton) instances are not supported at this time. The driver reads
-PCI config space with x86 port I/O (0xCF8/0xCFC) and cannot build for
-ARM64. Porting config space access to the UK ECAM API (available on aarch64
-since UK 0.19) is future work.
+On x86_64 Nitro v4 and newer UEFI boots, the driver discovers the device via
+ECAM (`ACPI MCFG`) and assigns unset BARs when needed. Legacy port I/O
+(`0xCF8`/`0xCFC`) stays as the fallback path. ARM64 (Graviton) instances are
+not supported yet.
 
 ## Kconfig Configuration Options
 
 The driver exposes the following Kconfig options in `Config.uk`:
 
-- `CONFIG_LIBENA`: Enable the AWS ENA native network driver.
-- `CONFIG_LIBENA_LLQ`: Enable Low Latency Queue (LLQ) direct MMIO push mode (default: `y`).
+- `CONFIG_LIBENA`: Enable the AWS ENA native network driver (default: `n`).
+- `CONFIG_LIBENA_LLQ`: Enable Low Latency Queue (LLQ) direct MMIO push mode (default: `n`).
+- `CONFIG_LIBENA_PCI_ECAM`: Access PCI config space via ECAM (`ACPI MCFG`) when present (default: `y`).
+- `CONFIG_LIBENA_PCI_BAR_ASSIGN`: Assign unset device BARs over ECAM (default: `y`, depends on `CONFIG_LIBENA_PCI_ECAM`).
 - `CONFIG_LIBENA_MAX_QUEUES`: Maximum number of IO queue pairs per device (default: `8`).
 - `CONFIG_LIBENA_RSS`: Enable hardware RSS steering of incoming flows across RX queues (default: `y`).
+- `CONFIG_LIBENA_MSIX`: Arm the MSI-X capability for hardware interrupts (default: `y`).
+- `CONFIG_LIBENA_MSIX_LCPU_LIST`: Comma-separated lcpu list for IO queue MSI-X vectors (default: `""`, depends on `CONFIG_LIBENA_MSIX`).
+- `CONFIG_LIBENA_VERBOSE_STATS`: Print periodic per-queue TX and RX stats to the console (default: `n`).
+- `CONFIG_LIBENA_HOST_INFO_LINUX_IDENTITY`: Report a Linux-style identity in `SET_HOST_INFO` for probe runs (default: `n`).
 
 ## Build Instructions
 
@@ -140,6 +146,6 @@ SPDX header, or names another license.
 
 The `reference/` directory holds unmodified copies of the upstream ENA headers,
 kept as a specification reference. They keep their upstream identifier,
-`GPL-2.0 OR Linux-OpenIB`. The build does not use them: no source file needs
-the `-Ireference` include path.
+`GPL-2.0 OR Linux-OpenIB`. The build does not pass `-Ireference` and does not
+include `reference/` headers.
 

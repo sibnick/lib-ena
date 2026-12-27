@@ -26,6 +26,8 @@ Unikraft-ENA/
 │   ├── ena_intr.h        # MSI-X vector allocation declarations
 │   ├── ena_llq.h         # Low Latency Queue (BAR2) declarations
 │   ├── ena_netdev.h      # libuknetdev adapter and operations table
+│   ├── ena_pci_bar.h     # Driver-side BAR assignment over ECAM
+│   ├── ena_pci_ecam.h    # ECAM (ACPI MCFG) config space discovery
 │   ├── ena_rss.h         # RSS configuration declarations
 │   └── ena_plat.h        # Platform abstraction layer (Unikraft vs Mock)
 ├── src/                  # Implementation source files
@@ -37,6 +39,8 @@ Unikraft-ENA/
 │   ├── ena_llq.c         # Low Latency Queue direct MMIO push path
 │   ├── ena_netdev.c      # libuknetdev adapter operations
 │   ├── ena_pci.c         # PCI driver probe, BAR mapping, and cleanup
+│   ├── ena_pci_bar.c     # Driver-side BAR assignment over ECAM
+│   ├── ena_pci_ecam.c    # ECAM (ACPI MCFG) config space discovery
 │   ├── ena_plat.c        # Platform abstraction (Unikraft vs Mock)
 │   ├── ena_rss.c         # RSS indirection table and hash configuration
 │   ├── ena_tx.c          # Transmit ring processing and doorbell push
@@ -47,10 +51,10 @@ Unikraft-ENA/
     └── test_pci_scaffold.c # Phase 1 verification tests
 ```
 
-The `tests/` tree holds 14 host test programs, a mock ENA device, and a small
-test framework. [docs/testing.md](testing.md) explains how to run them, what
-each binary covers, the controls the mock device offers, and how to add a test
-to the build.
+The `tests/` tree holds 18 host test programs, a Python unit test suite, a
+mock ENA device, and a small test framework. [docs/testing.md](testing.md)
+explains how to run them, what each binary covers, the controls the mock device
+offers, and how to add a test to the build.
 
 ---
 
