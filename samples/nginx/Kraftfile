@@ -1,7 +1,7 @@
 spec: v0.6
 
 name: nginx-ena
-version: 0.1.0
+version: 0.2.0
 description: Nginx web server on a Unikraft unikernel with the native AWS ENA driver (1 vCPU)
 
 unikraft:

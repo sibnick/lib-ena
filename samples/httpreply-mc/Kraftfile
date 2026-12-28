@@ -1,7 +1,7 @@
 spec: v0.6
 
 name: httpreply-mc-ena
-version: 0.1.0
+version: 0.2.0
 description: Official Unikraft multi-core HTTP reply benchmark server (threaded lwIP + per-core workers) with native AWS ENA driver
 
 unikraft:

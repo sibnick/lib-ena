@@ -4,7 +4,7 @@ This file records what each release of `lib-ena` contains. Release names are
 tags in this repository and follow semantic versioning. Each entry lists what
 the release adds, the limits a user must know, and how to verify a checkout.
 
-## Unreleased
+## 0.2.0 - 2026-12-28
 
 ### Added
 
@@ -38,6 +38,34 @@ the release adds, the limits a user must know, and how to verify a checkout.
 - Copied AENQ entries before doorbell and stopped polling after teardown (`22ecf0e72e`).
 - Bounded PCI capability walks and hardened MSI-X diagnostics (`28c118f957`).
 - Freed partial RX fragment chains in `ena_netdev_stop()` (`77ba332003`).
+- Compressed `tfb_validate.sh` inside `run_ec2_verification.py --smoke` user-data to fit under the 16 KB EC2 limit.
+
+### Known limits
+
+- **Architecture:** x86_64 only. ARM64 (Graviton) support remains deferred.
+- **Nitro v4+ UEFI ECAM and BAR assignment (experimental):** `c7a.large` still
+  hits an admin command timeout after BAR assignment (`43fddb4065`).
+- **Low Latency Queue (LLQ):** off by default (`CONFIG_LIBENA_LLQ=n`) because
+  probed EC2 instances declined LLQ negotiation.
+- **Multi-core sample (`samples/httpreply-mc`):** builds against pinned
+  `feature/ena-gcp-common` forks of Unikraft and `lib-lwip`.
+
+### Verified with
+
+- `make format-check`, `make license-check` (56 BSD-3-Clause files),
+  `make clean && make test` (18 host C binaries plus 13 Python unit tests), and
+  `make sanitize` (ASan and UBSan).
+- GitHub Actions CI (`.github/workflows/ci.yaml`): `host unit tests (x86_64)`,
+  `unikraft build (x86_64)`, and `unikraft multi-core build (x86_64)` all green
+  on `ubuntu-24.04`.
+- Real hardware on AWS `c6i.large` via
+  `samples/httpreply-mc/scripts/run_ec2_verification.py --smoke` (2026-12-28):
+  ENA probe, admin ready, AENQ groups `0x1f`, 6 MSI-X vectors armed, 2 TX and
+  2 RX queues, 128-entry RSS readback, `tfb_validate.sh` all checks passed, and
+  `wrk -t2 -c25 -d15s` sanity runs at 44,480 req/s (`/plaintext`) and
+  47,997 req/s (`/json`) with zero errors. Raw console evidence is archived in
+  `fossil uv` (`reports/v0.2.0_ec2_smoke_console_2026-12-28.txt` and
+  `reports/v0.2.0_ec2_smoke_client_2026-12-28.txt`).
 
 ## 0.1.0 - 2026-10-11
 

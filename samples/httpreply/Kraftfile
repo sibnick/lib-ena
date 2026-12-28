@@ -1,7 +1,7 @@
 spec: v0.6
 
 name: httpreply-ena
-version: 0.1.0
+version: 0.2.0
 description: Official Unikraft HTTP reply benchmark server with native AWS ENA driver
 
 unikraft:
